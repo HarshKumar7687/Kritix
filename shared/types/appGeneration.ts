@@ -106,12 +106,54 @@ const generatedRoleSchema = z.object({
   pages: z.array(z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/).max(60)).max(30),
 }).strict();
 
+const generatedWorkflowActionSchema = z.object({
+  recipientMode: z.enum(["actor", "recordOwner", "actorAndOwner", "role", "allUsers"]).default("actorAndOwner"),
+  roleName: z.string().trim().min(1).max(80).optional(),
+  title: z.string().trim().min(1).max(120),
+  message: z.string().trim().min(1).max(500),
+  kind: z.enum(["info", "success", "warning"]).default("info"),
+}).strict().superRefine((action, context) => {
+  if (action.recipientMode === "role" && !action.roleName) {
+    context.addIssue({ code: "custom", path: ["roleName"], message: "Role-targeted workflow notifications must specify roleName." });
+  }
+});
+
+const generatedWorkflowSchema = z.object({
+  name: z.string().trim().min(1).max(100),
+  enabled: z.boolean().default(true),
+  entityName: z.string().trim().min(1).max(80),
+  event: z.enum(["created", "updated", "deleted"]),
+  actions: z.array(generatedWorkflowActionSchema).min(1).max(10),
+}).strict();
+
+const generatedDataPermissionSchema = z.object({
+  roleName: z.string().trim().min(1).max(80),
+  entityName: z.string().trim().min(1).max(80),
+  canRead: z.boolean().default(true),
+  canCreate: z.boolean().default(false),
+  canUpdate: z.boolean().default(false),
+  canDelete: z.boolean().default(false),
+  ownRecordsOnly: z.boolean().default(false),
+  ownerField: entityFieldNameSchema.optional(),
+  readFields: z.array(entityFieldNameSchema).max(200).default([]),
+  writeFields: z.array(entityFieldNameSchema).max(200).default([]),
+}).strict();
+
+const generatedAppUserSchema = z.object({
+  name: z.string().trim().min(1).max(120),
+  email: z.string().trim().email().max(254),
+  roleNames: z.array(z.string().trim().min(1).max(80)).max(20).default([]),
+}).strict();
+
 export const generatedAppPlanSchema = z.object({
   summary: z.string().trim().min(1).max(2_000),
   entities: z.array(generatedEntitySchema).min(1).max(20),
   relationships: z.array(generatedRelationshipSchema).max(60),
   pages: z.array(generatedPageSchema).min(1).max(20),
   roles: z.array(generatedRoleSchema).max(12).default([]),
+  workflows: z.array(generatedWorkflowSchema).max(40).default([]),
+  dataPermissions: z.array(generatedDataPermissionSchema).max(100).default([]),
+  users: z.array(generatedAppUserSchema).max(30).default([]),
 }).strict().superRefine((plan, context) => {
   const entityNames = new Set<string>();
   plan.entities.forEach((entity, index) => {
@@ -200,6 +242,79 @@ export const generatedAppPlanSchema = z.object({
       }
     }
   });
+
+  const planRoleNames = new Set(plan.roles.map((role) => role.name.toLowerCase()));
+  const entitiesByName = new Map(plan.entities.map((entity) => [entity.name.toLowerCase(), entity]));
+
+  plan.workflows.forEach((workflow, workflowIndex) => {
+    if (!planEntityNames.has(workflow.entityName.toLowerCase())) {
+      context.addIssue({
+        code: "custom",
+        path: ["workflows", workflowIndex, "entityName"],
+        message: `Workflow entity "${workflow.entityName}" does not exist in this plan.`,
+      });
+    }
+    workflow.actions.forEach((action, actionIndex) => {
+      if (action.recipientMode === "role" && action.roleName && !planRoleNames.has(action.roleName.toLowerCase())) {
+        context.addIssue({
+          code: "custom",
+          path: ["workflows", workflowIndex, "actions", actionIndex, "roleName"],
+          message: `Workflow notification role "${action.roleName}" does not exist in this plan.`,
+        });
+      }
+    });
+  });
+
+  plan.dataPermissions.forEach((permission, index) => {
+    if (!planRoleNames.has(permission.roleName.toLowerCase())) {
+      context.addIssue({
+        code: "custom",
+        path: ["dataPermissions", index, "roleName"],
+        message: `Data permission role "${permission.roleName}" does not exist in this plan.`,
+      });
+    }
+    const entity = entitiesByName.get(permission.entityName.toLowerCase());
+    if (!entity) {
+      context.addIssue({
+        code: "custom",
+        path: ["dataPermissions", index, "entityName"],
+        message: `Data permission entity "${permission.entityName}" does not exist in this plan.`,
+      });
+      return;
+    }
+    if (permission.ownerField) {
+      const entityFields = new Set([entity.primaryKey.name, ...entity.fields.map((field) => field.name)]);
+      if (!entityFields.has(permission.ownerField)) {
+        context.addIssue({
+          code: "custom",
+          path: ["dataPermissions", index, "ownerField"],
+          message: `Owner field "${permission.ownerField}" does not exist on entity "${entity.name}".`,
+        });
+      }
+    }
+  });
+
+  const userEmails = new Set<string>();
+  plan.users.forEach((user, index) => {
+    const emailKey = user.email.toLowerCase();
+    if (userEmails.has(emailKey)) {
+      context.addIssue({
+        code: "custom",
+        path: ["users", index, "email"],
+        message: `Duplicate generated user email "${user.email}".`,
+      });
+    }
+    userEmails.add(emailKey);
+    for (const roleName of user.roleNames) {
+      if (!planRoleNames.has(roleName.toLowerCase())) {
+        context.addIssue({
+          code: "custom",
+          path: ["users", index, "roleNames"],
+          message: `User "${user.email}" references unknown role "${roleName}".`,
+        });
+      }
+    }
+  });
 });
 
 export interface AppGenerationSpecification {
@@ -241,10 +356,48 @@ export interface GeneratedAppPage {
   ast: AppAst;
 }
 
+export interface GeneratedAppWorkflowAction {
+  recipientMode: "actor" | "recordOwner" | "actorAndOwner" | "role" | "allUsers";
+  roleName?: string | undefined;
+  title: string;
+  message: string;
+  kind: "info" | "success" | "warning";
+}
+
+export interface GeneratedAppWorkflow {
+  name: string;
+  enabled: boolean;
+  entityName: string;
+  event: "created" | "updated" | "deleted";
+  actions: GeneratedAppWorkflowAction[];
+}
+
+export interface GeneratedAppDataPermission {
+  roleName: string;
+  entityName: string;
+  canRead: boolean;
+  canCreate: boolean;
+  canUpdate: boolean;
+  canDelete: boolean;
+  ownRecordsOnly: boolean;
+  ownerField?: string | undefined;
+  readFields: string[];
+  writeFields: string[];
+}
+
+export interface GeneratedAppUser {
+  name: string;
+  email: string;
+  roleNames: string[];
+}
+
 export interface GeneratedAppPlan {
   summary: string;
   entities: GeneratedAppEntity[];
   relationships: GeneratedAppRelationship[];
   pages: GeneratedAppPage[];
   roles: GeneratedAppRole[];
+  workflows?: GeneratedAppWorkflow[] | undefined;
+  dataPermissions?: GeneratedAppDataPermission[] | undefined;
+  users?: GeneratedAppUser[] | undefined;
 }

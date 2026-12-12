@@ -32,6 +32,7 @@ export function ProjectDashboard() {
   const [error, setError] = useState("");
   const [showCreate, setShowCreate] = useState(false);
   const [showGenerator, setShowGenerator] = useState(false);
+  const [pendingBlueprint, setPendingBlueprint] = useState<{ appName: string; blueprint: string } | null>(null);
   const [showBlueprintGenerator, setShowBlueprintGenerator] = useState(false);
   const [newName, setNewName] = useState("");
   const [creating, setCreating] = useState(false);
@@ -155,8 +156,27 @@ export function ProjectDashboard() {
       </section>
 
       {showCreate && <AppModal title="Create a new app" onClose={() => { if (!creating) setShowCreate(false); }}><p>Give your project a name. You can change it any time.</p><form className="dashboard-modal-form" onSubmit={(event) => void createApp(event)}><label className="studio-field">App name<input autoFocus maxLength={120} value={newName} onChange={(event) => setNewName(event.target.value)} placeholder="e.g. Northstar Studio" /></label>{createError && <p className="dashboard-modal-error" role="alert">{createError}</p>}<div className="project-modal-actions"><button className="secondary-action" type="button" onClick={() => setShowCreate(false)} disabled={creating}>Cancel</button><button className="primary-action" type="submit" disabled={creating || !newName.trim()}>{creating ? "Creating…" : "Create app"}</button></div></form></AppModal>}
-      {showGenerator && token && workspaceId && <AIFullStackAppWizard token={token} workspaceId={workspaceId} onClose={() => setShowGenerator(false)} onCreated={(app) => setApps((current) => [app, ...current.filter((item) => item.id !== app.id)])} />}
-      {showBlueprintGenerator && token && workspaceId && <BlueprintGenerationModal token={token} workspaceId={workspaceId} onClose={() => setShowBlueprintGenerator(false)} />}
+      {showGenerator && token && workspaceId && (
+        <AIFullStackAppWizard
+          token={token}
+          workspaceId={workspaceId}
+          initialBlueprint={pendingBlueprint}
+          onClose={() => { setShowGenerator(false); setPendingBlueprint(null); }}
+          onCreated={(app) => setApps((current) => [app, ...current.filter((item) => item.id !== app.id)])}
+        />
+      )}
+      {showBlueprintGenerator && token && workspaceId && (
+        <BlueprintGenerationModal
+          token={token}
+          workspaceId={workspaceId}
+          onClose={() => setShowBlueprintGenerator(false)}
+          onBuildFromBlueprint={(blueprint) => {
+            setShowBlueprintGenerator(false);
+            setPendingBlueprint(blueprint);
+            setShowGenerator(true);
+          }}
+        />
+      )}
       {renamingApp && <AppModal title="Rename app" onClose={() => { if (!renaming) setRenamingApp(null); }}><p>Update the name shown in your workspace and editor.</p><form className="dashboard-modal-form" onSubmit={(event) => void renameApp(event)}><label className="studio-field">App name<input autoFocus maxLength={120} value={appName} onChange={(event) => setAppName(event.target.value)} /></label>{renameError && <p className="dashboard-modal-error" role="alert">{renameError}</p>}<div className="project-modal-actions"><button className="secondary-action" type="button" onClick={() => setRenamingApp(null)} disabled={renaming}>Cancel</button><button className="primary-action" type="submit" disabled={renaming || !appName.trim() || appName.trim() === renamingApp.name}>{renaming ? "Saving…" : "Save name"}</button></div></form></AppModal>}
       {deletingApp && <AppModal title={`Delete “${deletingApp.name}”?`} onClose={() => { if (!deleting) setDeletingApp(null); }} danger><p>This permanently deletes the app, its pages, uploaded images, and stored records. This can’t be undone.</p><div className="project-modal-actions"><button className="secondary-action" type="button" onClick={() => setDeletingApp(null)} disabled={deleting}>Cancel</button><button className="danger-action" type="button" onClick={() => void deleteApp()} disabled={deleting}>{deleting ? "Deleting…" : "Delete app"}</button></div></AppModal>}
     </main>

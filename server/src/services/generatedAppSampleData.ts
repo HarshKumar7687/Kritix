@@ -16,7 +16,7 @@ type SeedableRelationship = {
   fieldName: string;
 };
 
-type GeneratedSampleRecord = Omit<Pick<AppRecordShape, "appId" | "workspaceId" | "entityId" | "collectionName" | "data" | "createdBy">, "entityId" | "createdBy"> & {
+type GeneratedSampleRecord = Omit<Pick<AppRecordShape, "appId" | "workspaceId" | "entityId" | "collectionName" | "data" | "createdBy" | "ownerEndUserId">, "entityId" | "createdBy"> & {
   _id: Types.ObjectId;
   entityId: Types.ObjectId;
   createdBy: Types.ObjectId;

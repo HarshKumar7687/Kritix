@@ -21,10 +21,12 @@ export function BlueprintGenerationModal({
   token,
   workspaceId,
   onClose,
+  onBuildFromBlueprint,
 }: {
   token: string;
   workspaceId: string;
   onClose: () => void;
+  onBuildFromBlueprint?: (blueprint: GeneratedBlueprint) => void;
 }) {
   const [description, setDescription] = useState("");
   const [blueprint, setBlueprint] = useState<GeneratedBlueprint | null>(null);
@@ -75,7 +77,17 @@ export function BlueprintGenerationModal({
             <textarea autoFocus required minLength={20} maxLength={5_000} rows={6} value={description} onChange={(event) => setDescription(event.currentTarget.value)} placeholder="For example: An employee management app for a growing company. HR manages employees and departments, staff can view their profiles and request leave, and managers approve requests and check attendance." />
           </label>
           <div className="bbp-generator-guidance"><span aria-hidden="true">✧</span><p>Download the generated <strong>.bbp</strong>, then upload it in <strong>Build with AI → Upload BBP</strong> to create the full app.</p></div>
-          {blueprint && <div className="bbp-generator-result" role="status"><div><strong>{blueprint.appName}.bbp is ready</strong><span>Your detailed blueprint is ready to download.</span></div><button type="button" className="primary-action" onClick={() => downloadBlueprint(blueprint)}>Download BBP <span aria-hidden="true">↓</span></button></div>}
+          {blueprint && (
+            <div className="bbp-generator-result" role="status">
+              <div><strong>{blueprint.appName}.bbp is ready</strong><span>Download the blueprint or build the full-stack app immediately.</span></div>
+              <div className="ai-app-wizard-actions">
+                <button type="button" className="secondary-action" onClick={() => downloadBlueprint(blueprint)}>Download BBP <span aria-hidden="true">↓</span></button>
+                {onBuildFromBlueprint && (
+                  <button type="button" className="primary-action" onClick={() => onBuildFromBlueprint(blueprint)}>Build app from BBP →</button>
+                )}
+              </div>
+            </div>
+          )}
           {error && <p className="ai-app-wizard-error" role="alert">{error}</p>}
           <footer className="ai-app-wizard-actions">
             <button type="button" className="secondary-action" onClick={onClose} disabled={generating}>Close</button>

@@ -1,4 +1,5 @@
 import { Router, type Response } from "express";
+import bcrypt from "bcryptjs";
 import { z } from "zod";
 import { Types } from "mongoose";
 import { env } from "../config/env.js";
@@ -20,6 +21,7 @@ import { requireWorkspaceAccess, workspaceEditors, workspaceReaders } from "../s
 import type { EntityShape } from "../models/Entity.js";
 import type { EntityRelationshipShape } from "../models/EntityRelationship.js";
 import { AppDataPermissionModel } from "../models/AppDataPermission.js";
+import { AppNotificationModel } from "../models/AppNotification.js";
 import { EndUserAccountModel } from "../models/EndUserAccount.js";
 import { ApiIntegrationModel } from "../models/ApiIntegration.js";
 import { AppWorkflowModel } from "../models/AppWorkflow.js";
@@ -36,6 +38,10 @@ import {
   generatedBlueprintSemanticIssues,
   normalizeGeneratedBlueprintData,
 } from "../services/blueprintGeneration.js";
+import {
+  DEFAULT_GENERATED_APP_USER_PASSWORD,
+  enrichGeneratedAppPlanResources,
+} from "../services/generatedAppEnrichment.js";
 import { makeOllamaCompatibleSchema } from "../services/ollamaJsonSchema.js";
 import {
   fetchOllama,
@@ -298,6 +304,42 @@ router.get(
   }),
 );
 
+async function requestGeneratedBlueprintData(
+  messages: Array<{ role: "system" | "user"; content: string }>,
+): Promise<{ parsed: unknown; doneReason?: string | undefined }> {
+  let upstream: OllamaResponse;
+  try {
+    upstream = await fetchOllama(`${env.OLLAMA_BASE_URL}/api/chat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({
+        model: env.OLLAMA_MODEL,
+        messages,
+        stream: false,
+        format: generatedBlueprintOutputFormat,
+        options: { temperature: 0.1, num_ctx: 16_384, num_predict: 6_000, repeat_last_n: 128, repeat_penalty: 1.1 },
+      }),
+      signal: AbortSignal.timeout(env.OLLAMA_TIMEOUT_MS),
+    });
+  } catch (error) {
+    throw ollamaTransportFailure(
+      error,
+      "generating the app blueprint",
+      "Ollama did not finish generating the blueprint before the time limit. Restart Ollama and the Kritix backend, confirm the configured model is loaded, then retry. If it continues, check Ollama's console for memory or model errors.",
+    );
+  }
+  if (!upstream.ok) throw await ollamaFailure(upstream, "generating the app blueprint");
+  const payload: unknown = await upstream.json().catch(() => undefined);
+  const body = z.object({ message: z.object({ content: z.string() }).passthrough(), error: z.string().optional(), done_reason: z.string().optional() }).passthrough().safeParse(payload);
+  if (!body.success) throw new HttpError(502, "OLLAMA_INVALID_RESPONSE", "The local AI service returned an invalid blueprint response.");
+  if (body.data.error) throw new HttpError(502, "OLLAMA_GENERATION_ERROR", body.data.error.replaceAll(env.OLLAMA_MODEL, "configured model").slice(0, 500));
+  try {
+    return { parsed: parseModelJson(body.data.message.content), doneReason: body.data.done_reason };
+  } catch {
+    throw new HttpError(502, "OLLAMA_INVALID_BLUEPRINT", "The local AI service did not return a readable blueprint. Try a more specific description.");
+  }
+}
+
 router.post(
   "/generate-blueprint",
   authenticate,
@@ -305,77 +347,86 @@ router.post(
     const input = parseInput(blueprintGenerationRequestSchema, request.body);
     await requireWorkspaceAccess(input.workspaceId, getAuthContext(request), workspaceEditors);
     const system = createBlueprintSystemPrompt();
-    let upstream: OllamaResponse;
-    try {
-      upstream = await fetchOllama(`${env.OLLAMA_BASE_URL}/api/chat`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Accept: "application/json" },
-        body: JSON.stringify({
-          model: env.OLLAMA_MODEL,
-          messages: [{ role: "system", content: system }, { role: "user", content: input.description }],
-          stream: false,
-          format: generatedBlueprintOutputFormat,
-          options: { temperature: 0.1, num_ctx: 8_192, num_predict: 4_000, repeat_last_n: 128, repeat_penalty: 1.1 },
-        }),
-        signal: AbortSignal.timeout(env.OLLAMA_TIMEOUT_MS),
-      });
-    } catch (error) {
-      throw ollamaTransportFailure(error, "generating the app blueprint", "Ollama did not finish generating the blueprint before the time limit. Restart Ollama and the Kritix backend, confirm the configured model is loaded, then retry. If it continues, check Ollama's console for memory or model errors.");
-    }
-    if (!upstream.ok) throw await ollamaFailure(upstream, "generating the app blueprint");
-    const payload: unknown = await upstream.json().catch(() => undefined);
-    const body = z.object({ message: z.object({ content: z.string() }).passthrough(), error: z.string().optional(), done_reason: z.string().optional() }).passthrough().safeParse(payload);
-    if (!body.success) throw new HttpError(502, "OLLAMA_INVALID_RESPONSE", "The local AI service returned an invalid blueprint response.");
-    if (body.data.error) throw new HttpError(502, "OLLAMA_GENERATION_ERROR", body.data.error.replaceAll(env.OLLAMA_MODEL, "configured model").slice(0, 500));
-    let generated: unknown;
-    try {
-      generated = JSON.parse(body.data.message.content);
-    } catch {
-      throw new HttpError(502, "OLLAMA_INVALID_BLUEPRINT", "The local AI service did not return a readable blueprint. Try a more specific description.");
-    }
-    const structured = generatedBlueprintDataSchema.safeParse(generated);
-    if (!structured.success) {
-      const problems = structured.error.issues.slice(0, 3).map((issue) => issue.message).join(" ");
-      throw new HttpError(502, "OLLAMA_INVALID_BLUEPRINT_DATA", `The model did not return valid structured BBP data. Retry once or add detail about the app's pages and records. ${problems}`);
-    }
-    const blueprintData = normalizeGeneratedBlueprintData(structured.data, input.description);
-    if (blueprintData.clarifications.length > 0) {
-      throw new HttpError(
-        422,
-        "BLUEPRINT_NEEDS_REQUIREMENTS",
-        blueprintData.clarifications[0]!,
-      );
-    }
-    const semanticIssues = generatedBlueprintSemanticIssues(blueprintData);
-    if (semanticIssues.length > 0) {
-      throw new HttpError(
-        422,
-        "BLUEPRINT_INCOMPLETE_REQUIREMENTS",
-        `The generated BBP needs more product detail before it can be built: ${semanticIssues.slice(0, 5).join(" ")}`,
-      );
-    }
-    if (body.data.done_reason === "length") {
-      throw new HttpError(502, "OLLAMA_INVALID_BLUEPRINT", "Ollama stopped before completing the structured BBP. Retry generation or shorten the app description.");
+    const initial = await requestGeneratedBlueprintData([
+      { role: "system", content: system },
+      { role: "user", content: input.description },
+    ]);
+
+    const validateBlueprintCandidate = (candidate: unknown, doneReason?: string) => {
+      const structured = generatedBlueprintDataSchema.safeParse(candidate);
+      if (!structured.success) {
+        const problems = structured.error.issues.slice(0, 5).map((issue) => `${issue.path.join(".") || "root"}: ${issue.message}`);
+        return { ok: false as const, issues: problems, kind: "schema" as const };
+      }
+      const blueprintData = normalizeGeneratedBlueprintData(structured.data, input.description);
+      if (blueprintData.clarifications.length > 0) {
+        return { ok: false as const, issues: blueprintData.clarifications, kind: "clarification" as const, data: blueprintData };
+      }
+      const semanticIssues = generatedBlueprintSemanticIssues(blueprintData);
+      if (semanticIssues.length > 0) {
+        return { ok: false as const, issues: semanticIssues, kind: "semantic" as const, data: blueprintData };
+      }
+      if (doneReason === "length") {
+        return { ok: false as const, issues: ["The structured BBP was truncated before completion."], kind: "length" as const, data: blueprintData };
+      }
+      const formattedBlueprint = formatGeneratedBlueprint(blueprintData);
+      if (formattedBlueprint.length > 60_000) {
+        return { ok: false as const, issues: ["The generated blueprint exceeds 60,000 characters."], kind: "too-large" as const, data: blueprintData };
+      }
+      const qualityIssues = generatedBlueprintQualityIssues(formattedBlueprint);
+      if (qualityIssues.length > 0) {
+        return { ok: false as const, issues: qualityIssues, kind: "quality" as const, data: blueprintData };
+      }
+      return { ok: true as const, blueprintData, formattedBlueprint };
+    };
+
+    let result = validateBlueprintCandidate(initial.parsed, initial.doneReason);
+    if (!result.ok && result.kind !== "too-large") {
+      const repaired = await requestGeneratedBlueprintData([
+        {
+          role: "system",
+          content: [
+            system,
+            "Fix every listed issue in the candidate structured BBP JSON. Resolve ambiguities by choosing sensible standard defaults, recording them in assumptions, and returning clarifications as an empty array []. Keep all existing product intent.",
+          ].join("\n\n"),
+        },
+        {
+          role: "user",
+          content: JSON.stringify({
+            description: input.description,
+            issues: result.issues,
+            candidate: result.data ?? initial.parsed,
+          }),
+        },
+      ]);
+      result = validateBlueprintCandidate(repaired.parsed, repaired.doneReason);
     }
 
-    const formattedBlueprint = formatGeneratedBlueprint(blueprintData);
-    if (formattedBlueprint.length > 60_000) {
-      throw new HttpError(422, "BLUEPRINT_TOO_LARGE", "The requested blueprint is too broad for one build-ready document. Reduce the number of pages, entities, or workflow details and retry.");
+    if (!result.ok) {
+      if (result.kind === "clarification") {
+        throw new HttpError(422, "BLUEPRINT_NEEDS_REQUIREMENTS", result.issues[0]!);
+      }
+      if (result.kind === "semantic") {
+        throw new HttpError(422, "BLUEPRINT_INCOMPLETE_REQUIREMENTS", `The generated BBP needs more product detail before it can be built: ${result.issues.slice(0, 5).join(" ")}`);
+      }
+      if (result.kind === "length") {
+        throw new HttpError(502, "OLLAMA_INVALID_BLUEPRINT", "Ollama stopped before completing the structured BBP. Retry generation or shorten the app description.");
+      }
+      if (result.kind === "too-large") {
+        throw new HttpError(422, "BLUEPRINT_TOO_LARGE", "The requested blueprint is too broad for one build-ready document. Reduce the number of pages, entities, or workflow details and retry.");
+      }
+      if (result.kind === "quality") {
+        throw new HttpError(500, "BLUEPRINT_FORMATTING_FAILED", `Kritix's deterministic BBP formatter produced an invalid document: ${result.issues.slice(0, 4).join(" ")}`);
+      }
+      throw new HttpError(502, "OLLAMA_INVALID_BLUEPRINT_DATA", `The model did not return valid structured BBP data. Retry once or add detail about the app's pages and records. ${result.issues.slice(0, 3).join(" ")}`);
     }
+
     const blueprint = generatedBlueprintSchema.safeParse({
-      appName: blueprintData.appName,
-      blueprint: formattedBlueprint,
+      appName: result.blueprintData.appName,
+      blueprint: result.formattedBlueprint,
     });
-    if (!blueprint.success || !generatedBlueprintIsComplete(formattedBlueprint, body.data.done_reason)) {
+    if (!blueprint.success || !generatedBlueprintIsComplete(result.formattedBlueprint)) {
       throw new HttpError(500, "BLUEPRINT_FORMATTING_FAILED", "Kritix could not render the structured BBP as a complete document.");
-    }
-    const qualityIssues = generatedBlueprintQualityIssues(formattedBlueprint);
-    if (qualityIssues.length > 0) {
-      throw new HttpError(
-        500,
-        "BLUEPRINT_FORMATTING_FAILED",
-        `Kritix's deterministic BBP formatter produced an invalid document: ${qualityIssues.slice(0, 4).join(" ")}`,
-      );
     }
     response.status(200).json({ data: { blueprint: blueprint.data } });
   }),
@@ -423,7 +474,13 @@ router.post(
           ),
         planRequirements,
       );
-      response.status(200).json({ data: { plan } });
+      const enrichedPlan = generatedAppPlanSchema.parse(
+        enrichGeneratedAppPlanResources(plan, {
+          appName: requirements.name,
+          requestedRoles: requirements.roles,
+        }),
+      );
+      response.status(200).json({ data: { plan: enrichedPlan } });
     } catch (error) {
       if (error instanceof GeneratedAppPlanRepairError) {
         throw new HttpError(502, "OLLAMA_INVALID_PLAN", formatGeneratedPlanRepairError(error));
@@ -445,7 +502,10 @@ router.post(
     const appId = new Types.ObjectId();
     const creatorId = new Types.ObjectId(auth.userId);
     const slug = await uniqueAppSlug(input.name);
-    const pages: AppPage[] = appPagesSchema.parse(input.plan.pages);
+    const plan = generatedAppPlanSchema.parse(
+      enrichGeneratedAppPlanResources(input.plan, { appName: input.name }),
+    );
+    const pages: AppPage[] = appPagesSchema.parse(plan.pages);
     const homeAst = pages.find((page) => page.slug === "home")?.ast ?? pages[0]!.ast;
     const createdUniqueIndexes: string[] = [];
 
@@ -463,7 +523,7 @@ router.post(
         isPublished: false,
       });
       const entityByName = new Map<string, EntityDocument>();
-      for (const entitySpec of input.plan.entities) {
+      for (const entitySpec of plan.entities) {
         const entityId = new Types.ObjectId();
         const primaryKey = entityFieldSchema.parse({
           id: randomUUID(),
@@ -495,7 +555,7 @@ router.post(
         }
       }
 
-      for (const relationshipSpec of input.plan.relationships) {
+      for (const relationshipSpec of plan.relationships) {
         const source = entityByName.get(relationshipSpec.sourceEntity.toLowerCase());
         const target = entityByName.get(relationshipSpec.targetEntity.toLowerCase());
         if (!source || !target) throw badRequest(`The relationship “${relationshipSpec.name}” refers to an entity outside this app plan.`);
@@ -532,25 +592,11 @@ router.post(
         }
       }
 
-      const generatedRelationships = await EntityRelationshipModel.find({ appId, workspaceId }).lean();
-      const sampleData = buildGeneratedAppSampleData(
-        appId,
-        workspaceId,
-        creatorId,
-        [...entityByName.values()],
-        generatedRelationships,
-      );
-      await persistGeneratedAppSampleData(sampleData, {
-        records: AppRecordModel,
-        links: EntityRelationLinkModel,
-        counters: {
-          updateOne: (filter, update, options) => EntityAutoNumberCounterModel.updateOne(filter, update, options),
-        },
-      });
-
-      if (input.plan.roles.length > 0) {
+      const roleIdByName = new Map<string, Types.ObjectId>();
+      let createdPagePermissionsCount = 0;
+      if (plan.roles.length > 0) {
         const permissionRows: Array<Record<string, unknown>> = [];
-        for (const roleSpec of input.plan.roles) {
+        for (const roleSpec of plan.roles) {
           const role = await AppRoleModel.create({
             appId,
             workspaceId,
@@ -559,30 +605,208 @@ router.post(
             ...(roleSpec.description ? { description: roleSpec.description } : {}),
             createdBy: creatorId,
           });
+          roleIdByName.set(roleSpec.name.toLowerCase(), role._id);
           for (const page of pagesGrantedToGeneratedRole(roleSpec.pages, pages)) {
             permissionRows.push({ appId, workspaceId, roleId: role._id, pageId: page.id, canView: true, createdBy: creatorId });
           }
         }
-        if (permissionRows.length > 0) await AppPagePermissionModel.insertMany(permissionRows);
+        if (permissionRows.length > 0) {
+          await AppPagePermissionModel.insertMany(permissionRows);
+          createdPagePermissionsCount = permissionRows.length;
+        }
+      }
+
+      let createdDataPermissionsCount = 0;
+      if (plan.dataPermissions.length > 0) {
+        const dataPermissionRows: Array<Record<string, unknown>> = [];
+        const seenRoleEntityPairs = new Set<string>();
+        for (const permission of plan.dataPermissions) {
+          const roleId = roleIdByName.get(permission.roleName.toLowerCase());
+          const entity = entityByName.get(permission.entityName.toLowerCase());
+          if (!roleId || !entity) continue;
+          const pairKey = `${roleId.toString()}::${entity._id.toString()}`;
+          if (seenRoleEntityPairs.has(pairKey)) continue;
+          seenRoleEntityPairs.add(pairKey);
+
+          const allFields = (entity.fields ?? []).map((field) => field.name);
+          const writableFields = (entity.fields ?? []).filter((field) => !field.autoNumber).map((field) => field.name);
+          const validFields = new Set(allFields);
+          const readFields = permission.readFields.length > 0
+            ? permission.readFields.filter((name) => validFields.has(name))
+            : allFields;
+          const writeFields = permission.canCreate || permission.canUpdate
+            ? (permission.writeFields.length > 0 ? permission.writeFields.filter((name) => validFields.has(name)) : writableFields)
+            : [];
+
+          dataPermissionRows.push({
+            appId,
+            workspaceId,
+            roleId,
+            entityId: entity._id,
+            canRead: permission.canRead,
+            canCreate: permission.canCreate,
+            canUpdate: permission.canUpdate,
+            canDelete: permission.canDelete,
+            ownRecordsOnly: permission.ownRecordsOnly,
+            ...(permission.ownRecordsOnly && permission.ownerField && validFields.has(permission.ownerField)
+              ? { ownerField: permission.ownerField }
+              : {}),
+            readFields: [...new Set(readFields)],
+            writeFields: [...new Set(writeFields)],
+            recordFilters: [],
+            createdBy: creatorId,
+          });
+        }
+        if (dataPermissionRows.length > 0) {
+          await AppDataPermissionModel.insertMany(dataPermissionRows);
+          createdDataPermissionsCount = dataPermissionRows.length;
+        }
+      }
+
+      const createdAccountIds: Types.ObjectId[] = [];
+      if (plan.users.length > 0) {
+        const defaultPasswordHash = await bcrypt.hash(DEFAULT_GENERATED_APP_USER_PASSWORD, 12);
+        const now = new Date();
+        const userDocs = plan.users.map((userSpec) => {
+          const roleIds = userSpec.roleNames
+            .map((roleName) => roleIdByName.get(roleName.toLowerCase()))
+            .filter((id): id is Types.ObjectId => Boolean(id));
+          return {
+            _id: new Types.ObjectId(),
+            appId,
+            workspaceId,
+            name: userSpec.name,
+            email: userSpec.email.toLowerCase(),
+            passwordHash: defaultPasswordHash,
+            roleIds,
+            isActive: true,
+            passwordChangedAt: now,
+            createdBy: creatorId,
+          };
+        });
+        await EndUserAccountModel.insertMany(userDocs);
+        createdAccountIds.push(...userDocs.map((userDoc) => userDoc._id));
+      }
+
+      const generatedRelationships = await EntityRelationshipModel.find({ appId, workspaceId }).lean();
+      const sampleData = buildGeneratedAppSampleData(
+        appId,
+        workspaceId,
+        creatorId,
+        [...entityByName.values()],
+        generatedRelationships,
+      );
+      if (createdAccountIds.length > 0) {
+        sampleData.records.forEach((record, index) => {
+          record.ownerEndUserId = createdAccountIds[index % createdAccountIds.length]!;
+        });
+      }
+      await persistGeneratedAppSampleData(sampleData, {
+        records: AppRecordModel,
+        links: EntityRelationLinkModel,
+        counters: {
+          updateOne: (filter, update, options) => EntityAutoNumberCounterModel.updateOne(filter, update, options),
+        },
+      });
+
+      let createdWorkflowsCount = 0;
+      if (plan.workflows.length > 0) {
+        const workflowDocs = plan.workflows
+          .map((workflowSpec) => {
+            const entity = entityByName.get(workflowSpec.entityName.toLowerCase());
+            if (!entity) return null;
+            const actions = workflowSpec.actions.map((action) => {
+              const roleId = action.recipientMode === "role" && action.roleName
+                ? roleIdByName.get(action.roleName.toLowerCase())
+                : undefined;
+              return {
+                id: randomUUID(),
+                type: "inAppNotification" as const,
+                recipientMode: roleId ? "role" as const : (action.recipientMode === "role" ? "actorAndOwner" as const : action.recipientMode),
+                ...(roleId ? { roleId: roleId.toString() } : {}),
+                title: action.title,
+                message: action.message,
+                kind: action.kind,
+              };
+            });
+            return {
+              appId,
+              workspaceId,
+              name: workflowSpec.name,
+              enabled: workflowSpec.enabled,
+              trigger: { entityId: entity._id, event: workflowSpec.event },
+              actions,
+              createdBy: creatorId,
+            };
+          })
+          .filter((doc): doc is NonNullable<typeof doc> => doc !== null);
+        if (workflowDocs.length > 0) {
+          await AppWorkflowModel.insertMany(workflowDocs);
+          createdWorkflowsCount = workflowDocs.length;
+        }
+      }
+
+      let createdNotificationsCount = 0;
+      if (createdAccountIds.length > 0) {
+        const notificationDocs = createdAccountIds.flatMap((recipientEndUserId) => ([
+          {
+            appId,
+            workspaceId,
+            recipientEndUserId,
+            title: `Welcome to ${app.name}`,
+            message: `Your account is ready with ${entityByName.size} entities, ${sampleData.records.length} sample records, and ${createdWorkflowsCount} automated workflows.`,
+            kind: "success" as const,
+            action: "created" as const,
+            isRead: false,
+            readAt: null,
+          },
+          {
+            appId,
+            workspaceId,
+            recipientEndUserId,
+            title: "Workflow notifications enabled",
+            message: "You will receive live in-app notifications whenever matching records are created, updated, or deleted.",
+            kind: "info" as const,
+            isRead: false,
+            readAt: null,
+          },
+        ]));
+        await AppNotificationModel.insertMany(notificationDocs, { ordered: false });
+        createdNotificationsCount = notificationDocs.length;
       }
 
       await saveAppVersionSnapshot(app, creatorId.toString(), "initial");
-      response.status(201).json({ data: { app: {
-        id: app._id.toString(),
-        workspaceId: app.workspaceId.toString(),
-        creatorId: creatorId.toString(),
-        name: app.name,
-        slug: app.slug,
-        activeTheme: app.activeTheme,
-        version: app.version,
-        ast: app.ast,
-        pages,
-        isPublished: app.isPublished,
-        createdAt: app.createdAt,
-        updatedAt: app.updatedAt,
-      } } });
+      response.status(201).json({ data: {
+        app: {
+          id: app._id.toString(),
+          workspaceId: app.workspaceId.toString(),
+          creatorId: creatorId.toString(),
+          name: app.name,
+          slug: app.slug,
+          activeTheme: app.activeTheme,
+          version: app.version,
+          ast: app.ast,
+          pages,
+          isPublished: app.isPublished,
+          createdAt: app.createdAt,
+          updatedAt: app.updatedAt,
+        },
+        provisioned: {
+          entities: entityByName.size,
+          relationships: generatedRelationships.length,
+          sampleRecords: sampleData.records.length,
+          roles: roleIdByName.size,
+          pagePermissions: createdPagePermissionsCount,
+          dataPermissions: createdDataPermissionsCount,
+          workflows: createdWorkflowsCount,
+          users: createdAccountIds.length,
+          notifications: createdNotificationsCount,
+          defaultUserPassword: DEFAULT_GENERATED_APP_USER_PASSWORD,
+        },
+      } });
     } catch (error) {
       await Promise.allSettled([
+        AppNotificationModel.deleteMany({ appId }),
         AppPagePermissionModel.deleteMany({ appId }),
         AppRoleModel.deleteMany({ appId }),
         AppVersionModel.deleteMany({ appId }),

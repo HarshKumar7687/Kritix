@@ -4,10 +4,135 @@ const generatedPageLayoutOnlyTypes = new Set([
   "Box", "Section", "Container", "Stack", "Grid", "Card", "Carousel", "Accordion",
   "Form", "Repeater", "Navbar", "Footer", "Divider", "Spacer",
 ]);
+const generatedActionComponentTypes = new Set(["Form", "Button"]);
+const generatedCollectionBindingTypes = new Set(["Repeater", "Chart", "Grid", "List", "Table", "Timeline", "FeatureList", "MetricGrid"]);
+const generatedEditableFormFieldTypes = new Set(["Input", "Textarea", "Select", "Checkbox", "Toggle", "RadioGroup"]);
 const visibleHeroProps = ["title", "description", "eyebrow", "actionText"];
+const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function singularizeVariants(value: string): string[] {
+  const lower = value.trim().toLowerCase();
+  const variants = [lower];
+  if (lower.endsWith("ies") && lower.length > 4) variants.push(`${lower.slice(0, -3)}y`);
+  if (lower.endsWith("es") && lower.length > 3) variants.push(lower.slice(0, -2));
+  if (lower.endsWith("s") && lower.length > 2) variants.push(lower.slice(0, -1));
+  return variants;
+}
+
+function resolveEntityName(candidate: unknown, entitiesByKey: Map<string, string>): string | undefined {
+  if (typeof candidate !== "string") return undefined;
+  for (const variant of singularizeVariants(candidate)) {
+    const match = entitiesByKey.get(variant);
+    if (match) return match;
+  }
+  return undefined;
+}
+
+function resolveRoleName(candidate: unknown, rolesByKey: Map<string, string>): string | undefined {
+  if (typeof candidate !== "string") return undefined;
+  return rolesByKey.get(candidate.trim().toLowerCase());
+}
+
+function hasEditableChild(nodes: unknown[]): boolean {
+  return nodes.some((node) =>
+    isRecord(node) && (
+      (typeof node.type === "string" && generatedEditableFormFieldTypes.has(node.type)) ||
+      (Array.isArray(node.children) && hasEditableChild(node.children))
+    ),
+  );
+}
+
+function defaultFormFieldsForEntity(entity: Record<string, unknown>, existingIds: Set<string>): unknown[] {
+  const fields = Array.isArray(entity.fields) ? entity.fields.filter(isRecord) : [];
+  const editable = fields
+    .filter((field) => !isRecord(field.autoNumber) && typeof field.name === "string")
+    .slice(0, 6);
+  const inputs: unknown[] = editable.map((field) => ({
+    id: createUniqueId(existingIds),
+    type: "Input",
+    props: {
+      name: String(field.name),
+      label: typeof field.label === "string" && field.label.trim() ? field.label.trim() : String(field.name),
+      type: field.type === "Email" ? "email" : field.type === "Number" ? "number" : field.type === "Date" ? "date" : "text",
+      required: Boolean(field.required),
+    },
+  }));
+  if (inputs.length === 0) {
+    inputs.push({
+      id: createUniqueId(existingIds),
+      type: "Input",
+      props: { name: "name", label: "Name", type: "text", required: true },
+    });
+  }
+  inputs.push({
+    id: createUniqueId(existingIds),
+    type: "Button",
+    props: { text: "Submit", type: "submit" },
+  });
+  return inputs;
+}
+
+function repairPageNodes(
+  nodes: unknown[],
+  entitiesByKey: Map<string, string>,
+  entitiesByName: Map<string, Record<string, unknown>>,
+  existingIds: Set<string>,
+): unknown[] {
+  return nodes.map((rawNode) => {
+    if (!isRecord(rawNode)) return rawNode;
+    let id = typeof rawNode.id === "string" && uuidPattern.test(rawNode.id) ? rawNode.id : "";
+    if (!id || existingIds.has(id)) {
+      id = createUniqueId(existingIds);
+    } else {
+      existingIds.add(id);
+    }
+
+    const next: Record<string, unknown> = { ...rawNode, id };
+    if (isRecord(rawNode.dataBinding)) {
+      const resolvedEntity = resolveEntityName(rawNode.dataBinding.entityName, entitiesByKey);
+      if (resolvedEntity) {
+        next.dataBinding = { ...rawNode.dataBinding, entityName: resolvedEntity };
+      }
+      const mode = (next.dataBinding as Record<string, unknown>).mode;
+      const hasField = Boolean((next.dataBinding as Record<string, unknown>).field || (next.dataBinding as Record<string, unknown>).targetProp);
+      if (mode === "collection" && !hasField && typeof rawNode.type === "string" && !generatedCollectionBindingTypes.has(rawNode.type)) {
+        delete next.dataBinding;
+      }
+    }
+    if (isRecord(rawNode.dataAction)) {
+      if (typeof rawNode.type === "string" && !generatedActionComponentTypes.has(rawNode.type)) {
+        delete next.dataAction;
+      } else {
+        const resolvedEntity = resolveEntityName(rawNode.dataAction.entityName, entitiesByKey);
+        if (resolvedEntity) {
+          next.dataAction = { ...rawNode.dataAction, entityName: resolvedEntity };
+        }
+      }
+    }
+
+    const children = Array.isArray(rawNode.children)
+      ? repairPageNodes(rawNode.children, entitiesByKey, entitiesByName, existingIds)
+      : undefined;
+
+    if (
+      rawNode.type === "Form" &&
+      isRecord(next.dataAction) &&
+      (next.dataAction.action === "create" || next.dataAction.action === "update") &&
+      !hasEditableChild(children ?? [])
+    ) {
+      const entity = typeof next.dataAction.entityName === "string" ? entitiesByName.get(next.dataAction.entityName) : undefined;
+      if (entity) {
+        next.children = [...(children ?? []), ...defaultFormFieldsForEntity(entity, existingIds)];
+        return next;
+      }
+    }
+    if (children !== undefined) next.children = children;
+    return next;
+  });
 }
 
 function hasVisiblePageContent(nodes: unknown[]): boolean {
@@ -80,10 +205,102 @@ export function normalizeGeneratedPlanDefaults(value: unknown): unknown {
       };
     })
     : value.entities;
+  const entitiesByKey = new Map<string, string>();
+  const entitiesByName = new Map<string, Record<string, unknown>>();
+  if (Array.isArray(entities)) {
+    for (const entity of entities) {
+      if (!isRecord(entity) || typeof entity.name !== "string") continue;
+      const trimmed = entity.name.trim();
+      entitiesByName.set(trimmed, entity);
+      for (const variant of singularizeVariants(trimmed)) {
+        if (!entitiesByKey.has(variant)) entitiesByKey.set(variant, trimmed);
+      }
+    }
+  }
+  const rolesByKey = new Map<string, string>();
+  if (Array.isArray(value.roles)) {
+    for (const role of value.roles) {
+      if (!isRecord(role) || typeof role.name !== "string") continue;
+      rolesByKey.set(role.name.trim().toLowerCase(), role.name.trim());
+    }
+  }
+
   const pages = Array.isArray(value.pages)
-    ? value.pages.map((page) => isRecord(page) ? addVisiblePageFallback(page) : page)
+    ? value.pages.map((page) => {
+      if (!isRecord(page)) return page;
+      let nextPage = page;
+      if (isRecord(page.ast) && Array.isArray(page.ast.root)) {
+        const existingIds = new Set<string>();
+        const repairedRoot = repairPageNodes(page.ast.root, entitiesByKey, entitiesByName, existingIds);
+        nextPage = { ...page, ast: { ...page.ast, root: repairedRoot } };
+      }
+      return addVisiblePageFallback(nextPage);
+    })
     : value.pages;
 
-  if (entities === value.entities && pages === value.pages) return value;
-  return { ...value, entities, pages };
+  const workflows = Array.isArray(value.workflows)
+    ? value.workflows
+      .filter(isRecord)
+      .map((workflow) => {
+        const entityName = resolveEntityName(workflow.entityName, entitiesByKey);
+        if (!entityName || !Array.isArray(workflow.actions)) return null;
+        const actions = workflow.actions
+          .filter(isRecord)
+          .map((action) => {
+            const roleName = action.recipientMode === "role" ? resolveRoleName(action.roleName, rolesByKey) : undefined;
+            if (action.recipientMode === "role" && !roleName) {
+              return { ...action, recipientMode: "actorAndOwner", roleName: undefined };
+            }
+            return roleName ? { ...action, roleName } : action;
+          });
+        if (actions.length === 0) return null;
+        return { ...workflow, entityName, actions };
+      })
+      .filter((item): item is NonNullable<typeof item> => item !== null)
+    : value.workflows;
+
+  const dataPermissions = Array.isArray(value.dataPermissions)
+    ? value.dataPermissions
+      .filter(isRecord)
+      .map((permission) => {
+        const roleName = resolveRoleName(permission.roleName, rolesByKey);
+        const entityName = resolveEntityName(permission.entityName, entitiesByKey);
+        if (!roleName || !entityName) return null;
+        return { ...permission, roleName, entityName };
+      })
+      .filter((item): item is NonNullable<typeof item> => item !== null)
+    : value.dataPermissions;
+
+  const seenEmails = new Set<string>();
+  const users = Array.isArray(value.users)
+    ? value.users
+      .filter(isRecord)
+      .map((user) => {
+        if (typeof user.email !== "string" || typeof user.name !== "string") return null;
+        const email = user.email.trim().toLowerCase();
+        if (!email || seenEmails.has(email)) return null;
+        seenEmails.add(email);
+        const roleNames = Array.isArray(user.roleNames)
+          ? user.roleNames.map((roleName) => resolveRoleName(roleName, rolesByKey)).filter((roleName): roleName is string => Boolean(roleName))
+          : [];
+        return { ...user, name: user.name.trim(), email, roleNames };
+      })
+      .filter((item): item is NonNullable<typeof item> => item !== null)
+    : value.users;
+
+  if (
+    entities === value.entities &&
+    pages === value.pages &&
+    workflows === value.workflows &&
+    dataPermissions === value.dataPermissions &&
+    users === value.users
+  ) return value;
+  return {
+    ...value,
+    entities,
+    pages,
+    ...(workflows !== undefined ? { workflows } : {}),
+    ...(dataPermissions !== undefined ? { dataPermissions } : {}),
+    ...(users !== undefined ? { users } : {}),
+  };
 }
