@@ -421,6 +421,7 @@ export function generatedBlueprintQualityIssues(blueprint: string): string[] {
   for (const [, identifier] of detailContent.matchAll(/`([A-Za-z][A-Za-z0-9_-]*)`/g)) {
     const token = (identifier ?? "").toLowerCase();
     if (!token) continue;
+    if ((componentTypes as readonly string[]).includes(identifier ?? "")) continue;
     if (allFields.has(token)) {
       issues.push(`Page Details must qualify field key "${identifier}" with its exact entity name.`);
       continue;

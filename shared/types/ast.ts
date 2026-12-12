@@ -227,6 +227,30 @@ export interface AutoNumberConfiguration {
   startAt: number;
 }
 
+export const valueHelpTypes = ["vhConfig", "vhQuery"] as const;
+export type ValueHelpType = (typeof valueHelpTypes)[number];
+
+export interface ValueHelpConfigOption {
+  value: string;
+  label?: string | undefined;
+}
+
+export interface AppValueHelpDefinition {
+  id: string;
+  appId: string;
+  workspaceId: string;
+  name: string;
+  slug: string;
+  type: ValueHelpType;
+  description?: string | undefined;
+  options: ValueHelpConfigOption[];
+  sourceEntityId?: string | undefined;
+  displayField?: string | undefined;
+  secondaryField?: string | undefined;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface EntityFieldDefinition {
   id: string;
   name: string;
@@ -239,6 +263,7 @@ export interface EntityFieldDefinition {
   description?: string | undefined;
   validation?: EntityFieldValidation | undefined;
   autoNumber?: AutoNumberConfiguration | undefined;
+  valueHelpId?: string | undefined;
   relationEntityId?: string | undefined;
   relationMany?: boolean | undefined;
   relationshipType?: RelationshipType | undefined;
@@ -483,10 +508,94 @@ const entityFieldBaseSchema = z.object({
   description: z.string().max(500).optional(),
   validation: entityFieldValidationSchema.optional(),
   autoNumber: autoNumberConfigurationSchema.optional(),
+  valueHelpId: objectIdStringSchema.optional(),
   relationEntityId: objectIdStringSchema.optional(),
   relationMany: z.boolean().optional(),
   relationshipType: z.enum(relationshipTypes).optional(),
   relationshipId: objectIdStringSchema.optional(),
+}).strict();
+
+function validateCommonFieldRules(
+  field: {
+    type: EntityFieldType;
+    required: boolean;
+    unique: boolean;
+    primaryKey?: boolean | undefined;
+    defaultValue?: JsonValue | undefined;
+    validation?: EntityFieldValidation | undefined;
+    autoNumber?: AutoNumberConfiguration | undefined;
+    valueHelpId?: string | undefined;
+    relationEntityId?: string | undefined;
+    relationMany?: boolean | undefined;
+  },
+  context: z.RefinementCtx,
+): void {
+  validateAutoNumberField(field, context);
+  if (field.autoNumber && field.valueHelpId) context.addIssue({ code: "custom", path: ["valueHelpId"], message: "Auto number fields cannot use a Value Help." });
+  if (field.valueHelpId && !["String", "Number", "Email", "Relation"].includes(field.type)) {
+    context.addIssue({ code: "custom", path: ["valueHelpId"], message: "Value Help can only be assigned to String, Number, Email, or Relation fields." });
+  }
+  if (field.type === "Relation" && !field.relationEntityId) context.addIssue({ code: "custom", path: ["relationEntityId"], message: "Choose the entity this field relates to." });
+  if (field.unique && (["Array", "Object", "Attachment", "Location"].includes(field.type) || field.type === "Relation" && field.relationMany)) context.addIssue({ code: "custom", path: ["unique"], message: "Array, Object, Attachment, Location, and multiple Relation fields cannot be unique." });
+  if (field.primaryKey && (!field.required || !field.unique || !entityPrimaryKeyTypes.includes(field.type as EntityPrimaryKeyType))) context.addIssue({ code: "custom", path: ["primaryKey"], message: "A primary key must be a required, unique scalar field." });
+  if (field.type !== "Number" && field.validation && (field.validation.min !== undefined || field.validation.max !== undefined)) context.addIssue({ code: "custom", path: ["validation"], message: "Minimum and maximum apply only to Number fields." });
+  if (!(field.type === "String" || field.type === "Email") && field.validation && (field.validation.minLength !== undefined || field.validation.maxLength !== undefined)) context.addIssue({ code: "custom", path: ["validation"], message: "Length rules apply only to String and Email fields." });
+}
+
+export const valueHelpConfigOptionSchema = z.object({
+  value: z.string().trim().min(1).max(200),
+  label: z.string().trim().min(1).max(200).optional(),
+}).strict();
+
+const valueHelpInputBaseSchema = z.object({
+  name: z.string().trim().min(1).max(80),
+  type: z.enum(valueHelpTypes),
+  description: z.string().trim().max(300).optional(),
+  options: z.array(valueHelpConfigOptionSchema).max(500).default([]),
+  sourceEntityId: objectIdStringSchema.optional(),
+  displayField: entityFieldNameSchema.optional(),
+  secondaryField: entityFieldNameSchema.optional(),
+}).strict();
+
+function validateValueHelpInput(
+  value: z.infer<typeof valueHelpInputBaseSchema>,
+  context: z.RefinementCtx,
+): void {
+  if (value.type === "vhConfig") {
+    if (value.options.length === 0) context.addIssue({ code: "custom", path: ["options"], message: "VH Config requires at least one selectable value." });
+    const seen = new Set<string>();
+    value.options.forEach((option, index) => {
+      const key = option.value.trim().toLowerCase();
+      if (seen.has(key)) context.addIssue({ code: "custom", path: ["options", index, "value"], message: "VH Config values must be unique." });
+      seen.add(key);
+    });
+    if (value.sourceEntityId || value.displayField || value.secondaryField) {
+      context.addIssue({ code: "custom", path: ["sourceEntityId"], message: "VH Config cannot specify a source entity or query display field." });
+    }
+    return;
+  }
+  if (!value.sourceEntityId) context.addIssue({ code: "custom", path: ["sourceEntityId"], message: "Choose a source entity for VH Query." });
+  if (!value.displayField) context.addIssue({ code: "custom", path: ["displayField"], message: "Choose a denormalized display field for VH Query." });
+  if (value.options.length > 0) context.addIssue({ code: "custom", path: ["options"], message: "VH Query loads records dynamically and cannot define static options." });
+}
+
+export const createValueHelpInputSchema = valueHelpInputBaseSchema.superRefine(validateValueHelpInput);
+export const updateValueHelpInputSchema = valueHelpInputBaseSchema.superRefine(validateValueHelpInput);
+
+export const appValueHelpDefinitionSchema: z.ZodType<AppValueHelpDefinition> = z.object({
+  id: objectIdStringSchema,
+  appId: objectIdStringSchema,
+  workspaceId: objectIdStringSchema,
+  name: z.string().trim().min(1).max(80),
+  slug: z.string().regex(/^[a-z][a-z0-9_]{0,63}$/),
+  type: z.enum(valueHelpTypes),
+  description: z.string().max(300).optional(),
+  options: z.array(valueHelpConfigOptionSchema),
+  sourceEntityId: objectIdStringSchema.optional(),
+  displayField: entityFieldNameSchema.optional(),
+  secondaryField: entityFieldNameSchema.optional(),
+  createdAt: z.string().datetime(),
+  updatedAt: z.string().datetime(),
 }).strict();
 
 function validateAutoNumberField(field: { type: EntityFieldType; required: boolean; unique: boolean; defaultValue?: JsonValue | undefined; autoNumber?: AutoNumberConfiguration | undefined }, context: z.RefinementCtx): void {
@@ -498,15 +607,10 @@ function validateAutoNumberField(field: { type: EntityFieldType; required: boole
 }
 
 export const entityFieldSchema = entityFieldBaseSchema.superRefine((field, context) => {
-  validateAutoNumberField(field, context);
-  if (field.type === "Relation" && !field.relationEntityId) context.addIssue({ code: "custom", path: ["relationEntityId"], message: "Choose the entity this field relates to." });
+  validateCommonFieldRules(field, context);
   if (field.type !== "Relation" && (field.relationEntityId || field.relationMany || field.relationshipType || field.relationshipId)) context.addIssue({ code: "custom", path: ["type"], message: "Relationship settings are only valid for Relation fields." });
   if (field.relationshipId && !field.relationshipType) context.addIssue({ code: "custom", path: ["relationshipType"], message: "Relationship-managed fields need a relationship type." });
   if (field.relationshipType && field.relationMany !== (field.relationshipType !== "one-to-one")) context.addIssue({ code: "custom", path: ["relationMany"], message: "Reference cardinality must match the relationship type." });
-  if (field.unique && (["Array", "Object", "Attachment", "Location"].includes(field.type) || field.type === "Relation" && field.relationMany)) context.addIssue({ code: "custom", path: ["unique"], message: "Array, Object, Attachment, Location, and multiple Relation fields cannot be unique." });
-  if (field.primaryKey && (!field.required || !field.unique || !entityPrimaryKeyTypes.includes(field.type as EntityPrimaryKeyType))) context.addIssue({ code: "custom", path: ["primaryKey"], message: "A primary key must be a required, unique scalar field." });
-  if (field.type !== "Number" && field.validation && (field.validation.min !== undefined || field.validation.max !== undefined)) context.addIssue({ code: "custom", path: ["validation"], message: "Minimum and maximum apply only to Number fields." });
-  if (!["String", "Email"].includes(field.type) && field.validation && (field.validation.minLength !== undefined || field.validation.maxLength !== undefined)) context.addIssue({ code: "custom", path: ["validation"], message: "Length rules apply only to String and Email fields." });
 });
 
 export const entityFieldsSchema = z.array(entityFieldSchema).max(100).superRefine((fields, context) => {
@@ -554,22 +658,12 @@ const primaryKeySetupSchema = z.object({ name: entityFieldNameSchema, type: z.en
 export const createEntityInputSchema = z.object({ name: z.string().trim().min(1).max(80), primaryKey: primaryKeySetupSchema.default({ name: "id", type: "String" }) }).strict();
 export const updateEntityInputSchema = z.object({ name: z.string().trim().min(1).max(80).optional() }).strict().refine((value) => value.name !== undefined, "Provide a new entity name.");
 export const createEntityFieldInputSchema = entityFieldBaseSchema.omit({ id: true, relationshipId: true, relationshipType: true }).extend({ id: z.string().uuid().optional() }).strict().superRefine((field, context) => {
-  validateAutoNumberField(field, context);
-  if (field.type === "Relation" && !field.relationEntityId) context.addIssue({ code: "custom", path: ["relationEntityId"], message: "Choose the entity this field relates to." });
+  validateCommonFieldRules(field, context);
   if (field.type !== "Relation" && (field.relationEntityId || field.relationMany)) context.addIssue({ code: "custom", path: ["type"], message: "Relationship settings are only valid for Relation fields." });
-  if (field.unique && (["Array", "Object", "Attachment", "Location"].includes(field.type) || field.type === "Relation" && field.relationMany)) context.addIssue({ code: "custom", path: ["unique"], message: "Array, Object, Attachment, Location, and multiple Relation fields cannot be unique." });
-  if (field.primaryKey && (!field.required || !field.unique || !entityPrimaryKeyTypes.includes(field.type as EntityPrimaryKeyType))) context.addIssue({ code: "custom", path: ["primaryKey"], message: "A primary key must be a required, unique scalar field." });
-  if (field.type !== "Number" && field.validation && (field.validation.min !== undefined || field.validation.max !== undefined)) context.addIssue({ code: "custom", path: ["validation"], message: "Minimum and maximum apply only to Number fields." });
-  if (!(field.type === "String" || field.type === "Email") && field.validation && (field.validation.minLength !== undefined || field.validation.maxLength !== undefined)) context.addIssue({ code: "custom", path: ["validation"], message: "Length rules apply only to String and Email fields." });
 });
 export const updateEntityFieldInputSchema = entityFieldBaseSchema.omit({ id: true, relationshipId: true, relationshipType: true }).strict().superRefine((field, context) => {
-  validateAutoNumberField(field, context);
-  if (field.type === "Relation" && !field.relationEntityId) context.addIssue({ code: "custom", path: ["relationEntityId"], message: "Choose the entity this field relates to." });
+  validateCommonFieldRules(field, context);
   if (field.type !== "Relation" && (field.relationEntityId || field.relationMany)) context.addIssue({ code: "custom", path: ["type"], message: "Relationship settings are only valid for Relation fields." });
-  if (field.unique && (["Array", "Object", "Attachment", "Location"].includes(field.type) || field.type === "Relation" && field.relationMany)) context.addIssue({ code: "custom", path: ["unique"], message: "Array, Object, Attachment, Location, and multiple Relation fields cannot be unique." });
-  if (field.primaryKey && (!field.required || !field.unique || !entityPrimaryKeyTypes.includes(field.type as EntityPrimaryKeyType))) context.addIssue({ code: "custom", path: ["primaryKey"], message: "A primary key must be a required, unique scalar field." });
-  if (field.type !== "Number" && field.validation && (field.validation.min !== undefined || field.validation.max !== undefined)) context.addIssue({ code: "custom", path: ["validation"], message: "Minimum and maximum apply only to Number fields." });
-  if (!(field.type === "String" || field.type === "Email") && field.validation && (field.validation.minLength !== undefined || field.validation.maxLength !== undefined)) context.addIssue({ code: "custom", path: ["validation"], message: "Length rules apply only to String and Email fields." });
 });
 export const createRelationshipInputSchema = z.object({
   name: z.string().trim().min(1).max(80),

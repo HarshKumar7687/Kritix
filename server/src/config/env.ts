@@ -20,7 +20,7 @@ const environmentSchema = z.object({
     .url()
     .refine((value) => ["http:", "https:"].includes(new URL(value).protocol), "OLLAMA_BASE_URL must use HTTP or HTTPS.")
     .default("http://127.0.0.1:11434"),
-  OLLAMA_MODEL: z.literal("gemma3:4b").default("gemma3:4b"),
+  OLLAMA_MODEL: z.string().trim().min(1).max(120).default("gemma3:4b"),
   OLLAMA_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(900_000).default(600_000),
 });
 

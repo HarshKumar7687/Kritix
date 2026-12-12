@@ -615,6 +615,7 @@ export function Inspector({
               </>}
             </>}
             {selectedNode.type !== "Chart" && <Field label="Target component property" value={binding.targetProp ?? ""} placeholder="Use the component default" onChange={(targetProp) => setBinding({ ...binding, targetProp: targetProp || undefined })} />}
+            {selectedNode.type === "Stat" && binding.mode === "collection" && <p className="inspector-hint">Leave Field path empty to display the live total count of matching backend records.</p>}
             {selectedNode.type === "Form" && <p className="inspector-hint">Each successful submission creates one record in this collection. Give every field a unique name to keep its value in the saved data.</p>}
             <p className="inspector-hint">Text values can reference data with <code>{"{{field.path}}"}</code>. A collection-bound Repeater renders one copy of its children per record.</p>
           </>

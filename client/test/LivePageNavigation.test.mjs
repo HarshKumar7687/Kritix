@@ -3,6 +3,7 @@ import test from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { LivePageNavigation } from "../src/LivePageNavigation.tsx";
+import { PreviewPageNavigation } from "../src/studio/PreviewPageNavigation.tsx";
 
 const appPages = [
   { id: "home", name: "Home", slug: "home" },
@@ -34,4 +35,18 @@ test("does not render navigation when role filtering leaves only one accessible 
   }));
 
   assert.equal(markup, "");
+});
+
+test("PreviewPageNavigation renders inline page links without a hamburger menu", () => {
+  const markup = renderToStaticMarkup(createElement(PreviewPageNavigation, {
+    appId: "6b1d32ed0d5bd50fe136b2c6",
+    appName: "AnimeVault",
+    pages: appPages.slice(0, 2),
+    activePageId: "home",
+  }));
+
+  assert.match(markup, /class="project-page-nav"/);
+  assert.match(markup, /href="\/open\/6b1d32ed0d5bd50fe136b2c6">Home<\/a>/);
+  assert.match(markup, /href="\/open\/6b1d32ed0d5bd50fe136b2c6\/design">design<\/a>/);
+  assert.doesNotMatch(markup, /hamburger|app-page-menu-toggle/);
 });

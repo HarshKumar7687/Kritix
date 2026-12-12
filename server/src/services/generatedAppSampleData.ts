@@ -57,7 +57,7 @@ function sampleValue(entity: SeedableEntity, field: EntityFieldDefinition, index
     case "Date": return new Date(Date.UTC(2025, 0, ordinal)).toISOString();
     case "Object": return { sample: true, ordinal, entity: entity.name };
     case "Array": return [`${field.label} sample ${ordinal}`];
-    case "File/Image": return `https://example.invalid/${encodeURIComponent(entity.slug)}/${field.name}-${ordinal}.png`;
+    case "File/Image": return "";
     case "Location": return { latitude: 0, longitude: 0, address: `${field.label} sample ${ordinal}` };
     case "Attachment":
     case "Relation":

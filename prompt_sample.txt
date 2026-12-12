@@ -1,0 +1,26 @@
+Build "Atelier Vesper", a modern clothing brand storefront and inventory management platform.
+
+Roles and Exact Page Access:
+- Admin: Home, Catalog, Collections, Orders, Customers, Analytics
+- Merchandiser: Home, Catalog, Collections
+- Customer: Home, Catalog, Collections, Orders
+
+Pages:
+1. Home: Brand editorial hero banner, collection metrics, quick links, and latest apparel highlights.
+2. Catalog: Clothing product cards and table showing a garment image slot (File/Image field photo left empty so garments display initials when no image is uploaded — do NOT add image URLs), SKU, Name, Category, Size, Color, Price, Stock Quantity, and Add Garment form.
+3. Collections: Seasonal clothing collections directory and Create Collection form.
+4. Orders: Customer clothing order table and Place Order form linking Customer and Product.
+5. Customers: Shopper directory with avatar image slot and Create Customer form.
+6. Analytics: Revenue and stock charts grouped by category and order status.
+
+Backend Entities:
+- Product: internal primary key productId; sku (required unique String auto-number prefix "AV-" start 1); name (String, required); category (String, required); size (String, required); color (String, required); price (Number, required); stockQty (Number, required); photo (File/Image, optional); relationship collection (many-to-one to Collection).
+- Collection: internal primary key collectionId; name (String, required, unique); season (String, required); releaseYear (Number, required); coverImage (File/Image, optional).
+- Customer: internal primary key customerId; fullName (String, required); email (Email, required, unique); city (String); avatar (File/Image, optional).
+- Order: internal primary key orderId; orderNumber (required unique String auto-number prefix "ORD-" start 1); quantity (Number, required); totalAmount (Number, required); status (String, required); orderDate (Date, required); relationships customer (many-to-one to Customer) and product (many-to-one to Product).
+
+Workflows & Notifications:
+- When a Product is created, notify Admin with "{{record.name}}".
+- When an Order is created, notify Admin and the owner/actor with "{{record.orderNumber}}".
+
+App Users: Admin, Merchandiser, and Customer accounts with default password 12345.

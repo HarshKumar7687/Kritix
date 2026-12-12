@@ -207,11 +207,22 @@ export function normalizeGeneratedPlanDefaults(value: unknown): unknown {
     : value.entities;
   const entitiesByKey = new Map<string, string>();
   const entitiesByName = new Map<string, Record<string, unknown>>();
+  const entityFieldsByName = new Map<string, Set<string>>();
   if (Array.isArray(entities)) {
     for (const entity of entities) {
       if (!isRecord(entity) || typeof entity.name !== "string") continue;
       const trimmed = entity.name.trim();
       entitiesByName.set(trimmed, entity);
+      const fieldSet = new Set<string>();
+      if (isRecord(entity.primaryKey) && typeof entity.primaryKey.name === "string") {
+        fieldSet.add(entity.primaryKey.name);
+      }
+      if (Array.isArray(entity.fields)) {
+        for (const field of entity.fields) {
+          if (isRecord(field) && typeof field.name === "string") fieldSet.add(field.name);
+        }
+      }
+      entityFieldsByName.set(trimmed, fieldSet);
       for (const variant of singularizeVariants(trimmed)) {
         if (!entitiesByKey.has(variant)) entitiesByKey.set(variant, trimmed);
       }
@@ -225,14 +236,36 @@ export function normalizeGeneratedPlanDefaults(value: unknown): unknown {
     }
   }
 
+  const relationships = Array.isArray(value.relationships)
+    ? value.relationships
+      .filter(isRecord)
+      .map((relationship) => {
+        const sourceEntity = resolveEntityName(relationship.sourceEntity, entitiesByKey);
+        const targetEntity = resolveEntityName(relationship.targetEntity, entitiesByKey);
+        if (!sourceEntity || !targetEntity) return null;
+        return { ...relationship, sourceEntity, targetEntity };
+      })
+      .filter((item): item is NonNullable<typeof item> => item !== null)
+    : value.relationships;
+
   const pages = Array.isArray(value.pages)
     ? value.pages.map((page) => {
       if (!isRecord(page)) return page;
       let nextPage = page;
+      if (typeof page.slug === "string" && !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(page.slug)) {
+        const normalizedSlug = page.slug
+          .normalize("NFKD")
+          .replace(/[\u0300-\u036f]/g, "")
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, "-")
+          .replace(/^-|-$/g, "")
+          .slice(0, 60) || "page";
+        nextPage = { ...nextPage, slug: normalizedSlug };
+      }
       if (isRecord(page.ast) && Array.isArray(page.ast.root)) {
         const existingIds = new Set<string>();
         const repairedRoot = repairPageNodes(page.ast.root, entitiesByKey, entitiesByName, existingIds);
-        nextPage = { ...page, ast: { ...page.ast, root: repairedRoot } };
+        nextPage = { ...nextPage, ast: { ...page.ast, root: repairedRoot } };
       }
       return addVisiblePageFallback(nextPage);
     })
@@ -266,30 +299,52 @@ export function normalizeGeneratedPlanDefaults(value: unknown): unknown {
         const roleName = resolveRoleName(permission.roleName, rolesByKey);
         const entityName = resolveEntityName(permission.entityName, entitiesByKey);
         if (!roleName || !entityName) return null;
-        return { ...permission, roleName, entityName };
+        const validFields = entityFieldsByName.get(entityName) ?? new Set<string>();
+        const ownerField = typeof permission.ownerField === "string" && validFields.has(permission.ownerField)
+          ? permission.ownerField
+          : undefined;
+        const readFields = Array.isArray(permission.readFields)
+          ? permission.readFields.filter((name): name is string => typeof name === "string" && validFields.has(name))
+          : [];
+        const writeFields = Array.isArray(permission.writeFields)
+          ? permission.writeFields.filter((name): name is string => typeof name === "string" && validFields.has(name))
+          : [];
+        const sanitized: Record<string, unknown> = {
+          ...permission,
+          roleName,
+          entityName,
+          readFields,
+          writeFields,
+        };
+        if (ownerField) sanitized.ownerField = ownerField;
+        else delete sanitized.ownerField;
+        return sanitized;
       })
       .filter((item): item is NonNullable<typeof item> => item !== null)
     : value.dataPermissions;
 
   const seenEmails = new Set<string>();
+  const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
   const users = Array.isArray(value.users)
     ? value.users
       .filter(isRecord)
       .map((user) => {
         if (typeof user.email !== "string" || typeof user.name !== "string") return null;
+        const name = user.name.trim();
         const email = user.email.trim().toLowerCase();
-        if (!email || seenEmails.has(email)) return null;
+        if (!name || !emailPattern.test(email) || seenEmails.has(email)) return null;
         seenEmails.add(email);
         const roleNames = Array.isArray(user.roleNames)
           ? user.roleNames.map((roleName) => resolveRoleName(roleName, rolesByKey)).filter((roleName): roleName is string => Boolean(roleName))
           : [];
-        return { ...user, name: user.name.trim(), email, roleNames };
+        return { ...user, name, email, roleNames };
       })
       .filter((item): item is NonNullable<typeof item> => item !== null)
     : value.users;
 
   if (
     entities === value.entities &&
+    relationships === value.relationships &&
     pages === value.pages &&
     workflows === value.workflows &&
     dataPermissions === value.dataPermissions &&
@@ -298,6 +353,7 @@ export function normalizeGeneratedPlanDefaults(value: unknown): unknown {
   return {
     ...value,
     entities,
+    relationships,
     pages,
     ...(workflows !== undefined ? { workflows } : {}),
     ...(dataPermissions !== undefined ? { dataPermissions } : {}),

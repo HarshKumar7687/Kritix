@@ -6,7 +6,7 @@ import { useTheme } from "../theme/ThemeProvider.js";
 import type { StudioApp } from "./types.js";
 import { StudioEditor } from "./StudioEditor.js";
 import { ProjectDashboard } from "./ProjectDashboard.js";
-import { PageNavigationSidebar } from "./PageNavigationSidebar.js";
+import { PreviewPageNavigation } from "./PreviewPageNavigation.js";
 import { useStudioAppearance } from "./StudioAppearance.js";
 
 const BackendStudio = lazy(() => import("./BackendStudio.js").then(({ BackendStudio: page }) => ({ default: page })));
@@ -27,9 +27,9 @@ function AppPreview({ app, pageSlug, canEdit }: { app: StudioApp; pageSlug?: str
   return (
     <main className="project-preview-page" data-live-app={app.slug}>
       <header className="project-preview-header">
-        <PageNavigationSidebar pages={pages} activePageId={page.id} appName={app.name} hrefForPage={(item) => `/open/${encodeURIComponent(app.id)}${item.slug === "home" ? "" : `/${encodeURIComponent(item.slug)}`}`} />
         <a className="studio-brand dashboard-brand" href="/"><span className="studio-mark">K</span><span>Kritix<span className="brand-muted"> Studio</span></span></a>
-        <div className="project-preview-actions"><span className={`project-status${app.isPublished ? " is-live" : ""}`}><i aria-hidden="true">{app.isPublished ? "✓" : "◷"}</i>{app.isPublished ? "Live app" : "Preview"}</span>{canEdit && <a className="secondary-action" href={`/edit/${encodeURIComponent(app.id)}`}>Edit app</a>}</div>
+        <PreviewPageNavigation appId={app.id} appName={app.name} pages={pages} activePageId={page.id} />
+        <div className="project-preview-actions">{app.isPublished && <a className="secondary-action" href={`/live/${encodeURIComponent(app.slug)}`}>Open live app</a>}<span className={`project-status${app.isPublished ? " is-live" : ""}`}><i aria-hidden="true">{app.isPublished ? "✓" : "◷"}</i>{app.isPublished ? "Live app" : "Preview"}</span>{canEdit && <a className="secondary-action" href={`/edit/${encodeURIComponent(app.id)}`}>Edit app</a>}</div>
       </header>
       <section className="project-preview-canvas"><ASTRenderer className="live-app-renderer" ast={page.ast} appSlug={app.isPublished ? app.slug : undefined} /></section>
     </main>

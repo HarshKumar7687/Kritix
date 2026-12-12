@@ -5,6 +5,7 @@ import {
   createEntityFieldInputSchema,
   createEntityInputSchema,
   createRelationshipInputSchema,
+  createValueHelpInputSchema,
   entityFieldNameSchema,
   entityFieldSchema,
   entityFieldsSchema,
@@ -16,6 +17,7 @@ import {
   updateEntityFieldInputSchema,
   updateEntityInputSchema,
   updateRelationshipInputSchema,
+  updateValueHelpInputSchema,
   type EntityFieldDefinition,
   type EntityFieldType,
   type EntityPrimaryKeyType,
@@ -33,7 +35,9 @@ import { EntityRelationLinkModel } from "../models/EntityRelationLink.js";
 import { relationLinkDocuments, relationshipSidesForEntity } from "../services/entityRelationshipSides.js";
 import { AppDataPermissionModel } from "../models/AppDataPermission.js";
 import { AppWorkflowModel } from "../models/AppWorkflow.js";
+import { AppValueHelpModel, type AppValueHelpShape } from "../models/AppValueHelp.js";
 import { EndUserAccountModel } from "../models/EndUserAccount.js";
+import { assertFieldValueHelpCompatible, assertRecordValueHelps, formatValueHelpQueryLabel, valueHelpView } from "../services/valueHelpService.js";
 import { entityRecordRateLimit } from "../middleware/rateLimits.js";
 import { authenticate, getAuthContext } from "../middleware/authenticate.js";
 import { asyncHandler } from "../http/asyncHandler.js";
@@ -51,6 +55,7 @@ const appParams = z.object({ appId: objectIdSchema }).strict();
 const entityParams = appParams.extend({ entityId: objectIdSchema }).strict();
 const fieldParams = entityParams.extend({ fieldId: z.string().uuid() }).strict();
 const relationshipParams = appParams.extend({ relationshipId: objectIdSchema }).strict();
+const valueHelpParams = appParams.extend({ valueHelpId: objectIdSchema }).strict();
 const recordParams = entityParams.extend({ recordId: objectIdSchema }).strict();
 const recordListQuery = z.object({
   page: z.coerce.number().int().min(1).max(1_000_000).default(1),
@@ -78,6 +83,18 @@ const recordBodySchema = z.object({
 function slugifyEntity(value: string, stableId: string = randomUUID()): string {
   const base = value.toLowerCase().normalize("NFKD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 54) || "entity";
   return `${base}_${stableId.replaceAll("-", "").slice(-8)}`;
+}
+
+function slugifyValueHelp(value: string, stableId: string = randomUUID()): string {
+  const base = value.toLowerCase().normalize("NFKD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 54) || "value_help";
+  return `${base}_${stableId.replaceAll("-", "").slice(-8)}`;
+}
+
+async function validateFieldValueHelpAssignment(appId: Types.ObjectId, field: EntityFieldDefinition): Promise<void> {
+  if (!field.valueHelpId) return;
+  const valueHelp = await AppValueHelpModel.findOne({ _id: new Types.ObjectId(field.valueHelpId), appId }).lean();
+  if (!valueHelp) throw badRequest("Selected Value Help does not belong to this app.");
+  assertFieldValueHelpCompatible(field, valueHelp);
 }
 
 function entityView(entity: EntityShape & { _id: Types.ObjectId }): EntityDefinitionView {
@@ -374,6 +391,7 @@ async function validateRecordData(
     }
   }
 
+  await assertRecordValueHelps(appId, entity.fields ?? [], normalized);
   return { data: normalized, manyToMany };
 }
 
@@ -504,10 +522,21 @@ router.delete("/apps/:appId/entities/:entityId", asyncHandler(async (request, re
     AppDataPermissionModel.deleteMany({ appId: app._id, workspaceId: app.workspaceId, entityId: entity._id }),
     AppWorkflowModel.deleteMany({ appId: app._id, workspaceId: app.workspaceId, "trigger.entityId": entity._id }),
   ]);
+  const deletedValueHelps = await AppValueHelpModel.find({ appId: app._id, sourceEntityId: entity._id }).select("_id").lean();
+  const deletedValueHelpIds = new Set(deletedValueHelps.map((item) => item._id.toString()));
+  if (deletedValueHelpIds.size > 0) {
+    await AppValueHelpModel.deleteMany({ appId: app._id, _id: { $in: deletedValueHelps.map((item) => item._id) } });
+  }
   const remaining = await EntityModel.find({ appId: app._id, _id: { $ne: entity._id } });
   for (const candidate of remaining) {
     const removedRelations = (candidate.fields ?? []).filter((field) => field.type === "Relation" && field.relationEntityId === entity._id.toString());
-    candidate.fields = (candidate.fields ?? []).filter((field) => !removedRelations.some((removed) => removed.id === field.id));
+    candidate.fields = (candidate.fields ?? [])
+      .filter((field) => !removedRelations.some((removed) => removed.id === field.id))
+      .map((field) => {
+        if (!field.valueHelpId || !deletedValueHelpIds.has(field.valueHelpId)) return field;
+        const { valueHelpId: _removedVh, ...rest } = field;
+        return rest;
+      });
     await candidate.save();
     for (const field of removedRelations) await AppRecordModel.updateMany({ appId: app._id, entityId: candidate._id }, { $unset: { [`data.${field.name}`]: "" } });
   }
@@ -522,6 +551,7 @@ router.post("/apps/:appId/entities/:entityId/fields", asyncHandler(async (reques
   const input = parseInput(createEntityFieldInputSchema, fieldRequirements(request.body));
   const field = entityFieldSchema.parse({ ...input, id: input.id ?? randomUUID() });
   if (field.type === "Relation" && (!field.relationEntityId || !await EntityModel.exists({ _id: field.relationEntityId, appId: app._id }))) throw badRequest("The related entity must belong to this app.");
+  await validateFieldValueHelpAssignment(app._id, field);
   if ((entity.fields ?? []).some((item) => item.name.toLowerCase() === field.name.toLowerCase())) throw conflict("A field with that name already exists.");
   if (field.primaryKey) await ensurePrimaryKeyValues(entity, field);
   const previousFields = entity.fields ?? [];
@@ -550,6 +580,7 @@ router.put("/apps/:appId/entities/:entityId/fields/:fieldId", asyncHandler(async
   if (input.type === "Relation" && (!input.relationEntityId || !await EntityModel.exists({ _id: input.relationEntityId, appId: app._id }))) throw badRequest("The related entity must belong to this app.");
   if ((entity.fields ?? []).some((field, fieldIndex) => fieldIndex !== index && field.name.toLowerCase() === input.name.toLowerCase())) throw conflict("A field with that name already exists.");
   const updatedField = entityFieldSchema.parse({ ...input, id: current.id, ...(current.relationshipId ? { relationshipId: current.relationshipId, relationshipType: current.relationshipType } : {}) });
+  await validateFieldValueHelpAssignment(app._id, updatedField);
   const previousFields = entity.fields;
   if (updatedField.primaryKey && !current.primaryKey) await ensurePrimaryKeyValues(entity, current);
   const nextFields = previousFields.map((field, fieldIndex) => {
@@ -843,6 +874,160 @@ router.delete("/apps/:appId/entities/:entityId/records/:recordId", entityRecordR
     if (workflowResult.errors.length) console.error("Workflow execution failed:", workflowResult.errors.join("; "));
   }
   response.status(204).end();
+}));
+
+router.get("/apps/:appId/value-helps", asyncHandler(async (request, response) => {
+  const { appId } = parseInput(appParams, request.params);
+  const app = await loadApp(request, appId);
+  const valueHelps = await AppValueHelpModel.find({ appId: app._id, workspaceId: app.workspaceId }).sort({ name: 1 }).lean();
+  response.status(200).json({ data: { valueHelps: valueHelps.map((item) => valueHelpView(item as AppValueHelpShape & { _id: Types.ObjectId })) } });
+}));
+
+router.post("/apps/:appId/value-helps", asyncHandler(async (request, response) => {
+  const { appId } = parseInput(appParams, request.params);
+  const app = await loadApp(request, appId, true);
+  const input = parseInput(createValueHelpInputSchema, request.body);
+  if (await AppValueHelpModel.exists({ appId: app._id, name: { $regex: `^${input.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, $options: "i" } })) {
+    throw conflict("A Value Help with that name already exists in this app.");
+  }
+  let sourceEntityObjectId: Types.ObjectId | null = null;
+  if (input.type === "vhQuery") {
+    const sourceEntity = await loadEntity(app._id, input.sourceEntityId!);
+    sourceEntityObjectId = sourceEntity._id;
+    const fields = sourceEntity.fields ?? [];
+    if (!fields.some((f) => f.name === input.displayField)) throw badRequest(`“${input.displayField}” is not a field on ${sourceEntity.name}.`);
+    if (input.secondaryField && !fields.some((f) => f.name === input.secondaryField)) throw badRequest(`“${input.secondaryField}” is not a field on ${sourceEntity.name}.`);
+  }
+  const id = new Types.ObjectId();
+  const created = await AppValueHelpModel.create({
+    _id: id,
+    appId: app._id,
+    workspaceId: app.workspaceId,
+    name: input.name,
+    slug: slugifyValueHelp(input.name, id.toString()),
+    type: input.type,
+    ...(input.description ? { description: input.description } : {}),
+    options: input.type === "vhConfig" ? input.options : [],
+    sourceEntityId: sourceEntityObjectId,
+    displayField: input.type === "vhQuery" ? input.displayField! : null,
+    secondaryField: input.type === "vhQuery" ? (input.secondaryField ?? null) : null,
+  });
+  response.status(201).json({ data: { valueHelp: valueHelpView(created) } });
+}));
+
+router.put("/apps/:appId/value-helps/:valueHelpId", asyncHandler(async (request, response) => {
+  const params = parseInput(valueHelpParams, request.params);
+  const app = await loadApp(request, params.appId, true);
+  const existing = await AppValueHelpModel.findOne({ _id: new Types.ObjectId(params.valueHelpId), appId: app._id, workspaceId: app.workspaceId });
+  if (!existing) throw notFound("Value Help not found.");
+  const input = parseInput(updateValueHelpInputSchema, request.body);
+  if (await AppValueHelpModel.exists({ appId: app._id, _id: { $ne: existing._id }, name: { $regex: `^${input.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, $options: "i" } })) {
+    throw conflict("A Value Help with that name already exists in this app.");
+  }
+
+  let sourceEntityObjectId: Types.ObjectId | null = null;
+  if (input.type === "vhQuery") {
+    const sourceEntity = await loadEntity(app._id, input.sourceEntityId!);
+    sourceEntityObjectId = sourceEntity._id;
+    const fields = sourceEntity.fields ?? [];
+    if (!fields.some((f) => f.name === input.displayField)) throw badRequest(`“${input.displayField}” is not a field on ${sourceEntity.name}.`);
+    if (input.secondaryField && !fields.some((f) => f.name === input.secondaryField)) throw badRequest(`“${input.secondaryField}” is not a field on ${sourceEntity.name}.`);
+  }
+
+  const appEntities = await EntityModel.find({ appId: app._id }).lean();
+  const nextShape = {
+    name: input.name,
+    type: input.type,
+    sourceEntityId: sourceEntityObjectId,
+  };
+  for (const entity of appEntities) {
+    for (const field of entity.fields ?? []) {
+      if (field.valueHelpId === existing._id.toString()) {
+        assertFieldValueHelpCompatible(field, nextShape);
+      }
+    }
+  }
+
+  existing.name = input.name;
+  existing.slug = slugifyValueHelp(input.name, existing._id.toString());
+  existing.type = input.type;
+  existing.description = input.description;
+  existing.options = input.type === "vhConfig" ? input.options : [];
+  existing.sourceEntityId = sourceEntityObjectId;
+  existing.displayField = input.type === "vhQuery" ? input.displayField! : null;
+  existing.secondaryField = input.type === "vhQuery" ? (input.secondaryField ?? null) : null;
+  await existing.save();
+  response.status(200).json({ data: { valueHelp: valueHelpView(existing) } });
+}));
+
+router.delete("/apps/:appId/value-helps/:valueHelpId", asyncHandler(async (request, response) => {
+  const params = parseInput(valueHelpParams, request.params);
+  const app = await loadApp(request, params.appId, true);
+  const deleted = await AppValueHelpModel.findOneAndDelete({ _id: new Types.ObjectId(params.valueHelpId), appId: app._id, workspaceId: app.workspaceId });
+  if (!deleted) throw notFound("Value Help not found.");
+  const targetId = deleted._id.toString();
+  const entities = await EntityModel.find({ appId: app._id });
+  for (const entity of entities) {
+    const hasRef = (entity.fields ?? []).some((field) => field.valueHelpId === targetId);
+    if (!hasRef) continue;
+    entity.fields = (entity.fields ?? []).map((field) => {
+      if (field.valueHelpId !== targetId) return field;
+      const { valueHelpId: _removed, ...rest } = field;
+      return rest;
+    });
+    await entity.save();
+  }
+  response.status(204).end();
+}));
+
+router.get("/apps/:appId/value-helps/:valueHelpId/options", asyncHandler(async (request, response) => {
+  const params = parseInput(valueHelpParams, request.params);
+  const app = await loadApp(request, params.appId);
+  const valueHelp = await AppValueHelpModel.findOne({ _id: new Types.ObjectId(params.valueHelpId), appId: app._id, workspaceId: app.workspaceId }).lean();
+  if (!valueHelp) throw notFound("Value Help not found.");
+  if (valueHelp.type === "vhConfig") {
+    response.status(200).json({
+      data: {
+        type: "vhConfig",
+        options: (valueHelp.options ?? []).map((option) => ({
+          value: option.value,
+          label: option.label || option.value,
+        })),
+      },
+    });
+    return;
+  }
+  const sourceEntity = valueHelp.sourceEntityId ? await EntityModel.findOne({ _id: valueHelp.sourceEntityId, appId: app._id }).lean() : null;
+  if (!sourceEntity) {
+    response.status(200).json({ data: { type: "vhQuery", primaryKeyField: null, displayField: valueHelp.displayField ?? null, options: [] } });
+    return;
+  }
+  const primaryKeyField = (sourceEntity.fields ?? []).find((field) => field.primaryKey === true)?.name ?? null;
+  const records = await AppRecordModel.find({ appId: app._id, workspaceId: app.workspaceId, entityId: sourceEntity._id })
+    .sort({ createdAt: -1 })
+    .limit(200)
+    .lean();
+  response.status(200).json({
+    data: {
+      type: "vhQuery",
+      entityName: sourceEntity.name,
+      primaryKeyField,
+      displayField: valueHelp.displayField ?? null,
+      options: records.map((record) => ({
+        value: record._id.toString(),
+        label: formatValueHelpQueryLabel(
+          record.data as Record<string, unknown>,
+          valueHelp.displayField,
+          valueHelp.secondaryField,
+          primaryKeyField,
+          record._id.toString(),
+        ),
+        ...(primaryKeyField && record.data?.[primaryKeyField] !== undefined
+          ? { primaryKeyValue: String(record.data[primaryKeyField]) }
+          : {}),
+      })),
+    },
+  });
 }));
 
 export const backendRouter = router;

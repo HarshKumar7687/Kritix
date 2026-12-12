@@ -84,7 +84,7 @@ test("builds five typed synthetic records for every entity with connected relati
   assert.ok(heroRecords.every((record) => typeof record.data.level === "number" && typeof record.data.active === "boolean"));
   assert.ok(heroRecords.every((record) => typeof record.data.joined === "string" && Array.isArray(record.data.tags)));
   assert.ok(heroRecords.every((record) => typeof record.data.profile === "object" && record.data.profile !== null));
-  assert.ok(heroRecords.every((record) => entityFileImageValueSchema.safeParse(record.data.avatar).success));
+  assert.ok(heroRecords.every((record) => record.data.avatar === "" && entityFileImageValueSchema.safeParse(record.data.avatar).success));
   assert.ok(heroRecords.every((record) => entityLocationSchema.safeParse(record.data.base).success));
   assert.ok(sampleData.counters.some((counter) => counter.entityId.equals(hero._id) && counter.fieldId === hero.fields.find((item) => item.name === "code")!.id && counter.value === 14));
 

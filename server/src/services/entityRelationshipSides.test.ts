@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { Types, type FilterQuery } from "mongoose";
+import { Types, type QueryFilter } from "mongoose";
 import { createRelationshipInputSchema } from "@kritix/shared";
 import { relationLinkDocuments, relationshipSidesForEntity } from "./entityRelationshipSides.js";
 import { prepareRecordData } from "./runtimeEntityRecords.js";
@@ -59,7 +59,7 @@ test("self one-to-many record persistence validates and stores same-entity refer
   const entityId = new Types.ObjectId();
   const targetRecordId = new Types.ObjectId();
   const relationshipId = new Types.ObjectId();
-  context.mock.method(AppRecordModel, "countDocuments", async (filter: FilterQuery<AppRecordShape>) => {
+  context.mock.method(AppRecordModel, "countDocuments", async (filter: QueryFilter<AppRecordShape>) => {
     assert.equal(String(filter.entityId), entityId.toString());
     assert.equal(String(filter.appId), appId.toString());
     return 1;

@@ -27,6 +27,7 @@ import { AppDataPermissionModel } from "../models/AppDataPermission.js";
 import { AppNotificationModel } from "../models/AppNotification.js";
 import { ApiIntegrationModel } from "../models/ApiIntegration.js";
 import { AppWorkflowModel } from "../models/AppWorkflow.js";
+import { AppValueHelpModel } from "../models/AppValueHelp.js";
 import { AppReusableComponentModel } from "../models/AppReusableComponent.js";
 import { saveAppVersionSnapshot } from "../services/appVersionHistory.js";
 
@@ -249,6 +250,7 @@ router.delete(
     await AppNotificationModel.deleteMany({ appId: app._id, workspaceId: app.workspaceId });
     await ApiIntegrationModel.deleteMany({ appId: app._id, workspaceId: app.workspaceId });
     await AppWorkflowModel.deleteMany({ appId: app._id, workspaceId: app.workspaceId });
+    await AppValueHelpModel.deleteMany({ appId: app._id, workspaceId: app.workspaceId });
     await AppReusableComponentModel.deleteMany({ appId: app._id, workspaceId: app.workspaceId });
     await EndUserAccountModel.deleteMany({ appId: app._id, workspaceId: app.workspaceId });
     await AppRoleModel.deleteMany({ appId: app._id, workspaceId: app.workspaceId });

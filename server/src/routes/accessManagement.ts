@@ -98,8 +98,14 @@ router.post("/apps/:appId/roles", asyncHandler(async (request, response) => {
   const app = await loadManageableApp(request, appId);
   const input = parseInput(createAppRoleInputSchema, request.body);
   try {
-    const role = await AppRoleModel.create({ appId: app._id, workspaceId: app.workspaceId, name: input.name, slug: slugifyRole(input.name), description: input.description, createdBy: new Types.ObjectId(getAuthContext(request).userId) });
-    response.status(201).json({ data: { role: roleView(role) } });
+    const role = await AppRoleModel.create({
+      appId: app._id,
+      workspaceId: app.workspaceId,
+      name: input.name,
+      slug: slugifyRole(input.name),
+      ...(input.description !== undefined ? { description: input.description } : {}),
+  createdBy: new Types.ObjectId(getAuthContext(request).userId)
+});response.status(201).json({ data: { role: roleView(role) } });
   } catch (error) {
     if (isDuplicateKey(error)) throw conflict("A role with a similar name already exists in this app.");
     throw error;

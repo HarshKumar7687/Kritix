@@ -8,6 +8,7 @@ import { relationLinkDocuments } from "./entityRelationshipSides.js";
 import { EntityRelationshipModel } from "../models/EntityRelationship.js";
 import { badRequest, conflict, notFound } from "../http/errors.js";
 import { parseInput } from "../http/validation.js";
+import { assertRecordValueHelps } from "./valueHelpService.js";
 
 type RuntimeEntity = EntityShape & { _id: Types.ObjectId };
 type RuntimeRecordData = Record<string, unknown>;
@@ -178,6 +179,7 @@ export async function prepareRecordData(
       if (await AppRecordModel.exists(query)) throw conflict(`${field.label} must be unique; another record already uses this value.`);
     }
   }
+  await assertRecordValueHelps(appId, fields, normalized);
   return { data: normalized, manyToMany };
 }
 

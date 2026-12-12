@@ -124,3 +124,12 @@ test("rejects unsupported components and illegal Section-to-Container nesting gu
   assert.ok(generatedBlueprintQualityIssues(unsupportedComponent).some((issue) => issue.includes('Page Layout lists unsupported component "MagicWidget"')));
   assert.ok(generatedBlueprintQualityIssues(invalidHierarchy).some((issue) => issue.includes("contradicts Kritix's rule")));
 });
+
+test("allows supported PascalCase UI components like Avatar even when an entity defines an avatar field", () => {
+  const withAvatarComponentAndField = exampleStructuredBlueprint
+    .replace("Components used: \`Heading\`, \`Text\`", "Components used: \`Heading\`, \`Text\`, \`Avatar\`")
+    .replace("| Contact Directory | \`contact-directory\` | Administrator | \`Heading\`, \`Text\`, and \`Repeater\` listing \`Contact.name\`. |", "| Contact Directory | \`contact-directory\` | Administrator | \`Heading\`, \`Avatar\`, and \`Repeater\` listing \`Contact.name\` and \`Contact.avatar\`. |")
+    .replace("| \`name\` | Name | String | Yes | No | No | No |", "| \`name\` | Name | String | Yes | No | No | No |\n| \`avatar\` | Avatar | File/Image | No | No | No | No |");
+
+  assert.deepEqual(generatedBlueprintQualityIssues(withAvatarComponentAndField), []);
+});

@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { generatedAppPlanSchema, type GeneratedAppPlan } from "@kritix/shared";
+import { formatGeneratedBlueprint, generatedBlueprintDataSchema } from "./blueprintGeneration.js";
+import { generatedBlueprintQualityIssues } from "./blueprintQuality.js";
 import { DEFAULT_GENERATED_APP_USER_PASSWORD, enrichGeneratedAppPlanResources } from "./generatedAppEnrichment.js";
 import { generatedAppPlanTokenBudget, maximumGeneratedAppPlanTokens } from "./generatedAppPlanGeneration.js";
 import { validateOrRepairGeneratedAppPlan } from "./generatedAppPlanRepair.js";
@@ -121,4 +123,125 @@ test("validateOrRepairGeneratedAppPlan repairs non-UUID node IDs, entity plurali
   assert.equal(result.pages[0]!.ast.root[1]!.dataBinding?.entityName, "Employee");
   assert.equal(result.pages[1]!.ast.root[1]!.dataAction?.entityName, "LeaveRequest");
   assert.ok((result.pages[1]!.ast.root[1]!.children?.length ?? 0) >= 2);
+});
+
+test("sanitizes invalid dataPermission fields, malformed user emails, and relationship entity plurality", async () => {
+  const raw = {
+    ...basePlan(),
+    roles: [{ name: "Admin", pages: ["home", "leave-requests"] }],
+    relationships: [
+      {
+        name: "Employee Leave",
+        sourceEntity: "employees",
+        targetEntity: "LeaveRequests",
+        type: "one-to-many",
+        fieldName: "leaveRequests",
+      },
+    ],
+    dataPermissions: [
+      {
+        roleName: "admin",
+        entityName: "employees",
+        canRead: true,
+        canCreate: true,
+        canUpdate: true,
+        canDelete: true,
+        ownRecordsOnly: true,
+        ownerField: "nonexistentField",
+        readFields: ["fullName", "ghostField"],
+        writeFields: ["fullName", "ghostField"],
+      },
+    ],
+    users: [
+      { name: "Bad User", email: "not-an-email", roleNames: ["admin"] },
+      { name: "Good Admin", email: "admin@peoplehub.app", roleNames: ["admin"] },
+    ],
+  };
+
+  let repairCalls = 0;
+  const result = await validateOrRepairGeneratedAppPlan(raw, async () => {
+    repairCalls += 1;
+    return raw;
+  });
+
+  assert.equal(repairCalls, 0);
+  assert.equal(result.relationships[0]!.sourceEntity, "Employee");
+  assert.equal(result.relationships[0]!.targetEntity, "LeaveRequest");
+  assert.equal(result.dataPermissions?.[0]?.ownerField, undefined);
+  assert.deepEqual(result.dataPermissions?.[0]?.readFields, ["fullName"]);
+  assert.deepEqual(result.users?.length, 1);
+  assert.equal(result.users?.[0]?.email, "admin@peoplehub.app");
+});
+
+test("formatGeneratedBlueprint strips stray backticks in detail text and pairs cleanly with BBP role-grant repair", async () => {
+  const bbpData = generatedBlueprintDataSchema.parse({
+    appName: "PeopleHub",
+    overview: "Employee directory and leave portal.",
+    goals: ["Track employees and leave requests."],
+    assumptions: ["Admin manages all pages."],
+    roles: [
+      { name: "Admin", description: "Full access.", pageSlugs: ["home", "employees"] },
+    ],
+    pages: [
+      {
+        name: "Home",
+        slug: "home",
+        purpose: "Welcome dashboard.",
+        visibleContent: "Shows welcome `greeting` and summary.",
+        components: ["Heading", "Text"],
+        dataBindings: [],
+        forms: [],
+        deleteActions: [],
+        interactions: ["Navigate via `menu`."],
+      },
+      {
+        name: "Employees",
+        slug: "employees",
+        purpose: "Manage employees.",
+        visibleContent: "Shows employee list and form.",
+        components: ["Heading", "Repeater", "Form", "Input", "Button"],
+        dataBindings: [{ entityName: "Employee", fieldKeys: ["fullName"], relationshipKeys: [] }],
+        forms: [{ entityName: "Employee", action: "create", fieldKeys: ["fullName"], submitLabel: "Save" }],
+        deleteActions: [],
+        interactions: [],
+      },
+    ],
+    entities: [
+      {
+        name: "Employee",
+        fields: [
+          { key: "employeeKey", label: "Employee Key", type: "String", required: true, unique: true, primaryKey: true, autoNumber: { enabled: false, prefix: "", suffix: "", startAt: 1 }, description: "Internal key." },
+          { key: "fullName", label: "Full Name", type: "String", required: true, unique: false, primaryKey: false, autoNumber: { enabled: false, prefix: "", suffix: "", startAt: 1 }, description: "Employee full name." },
+        ],
+      },
+    ],
+    relationships: [],
+    crudWorkflows: ["Notify Admin when Employee is created."],
+    businessRules: ["Full name is required."],
+    searchAndSort: ["Search by fullName."],
+    searchDefinitions: [{ entityName: "Employee", searchFieldKeys: ["fullName"], filterFieldKeys: [], sortFieldKeys: ["fullName"] }],
+    reportNotes: ["Count employees."],
+    reports: [],
+    theme: "Modern frosted glass.",
+    securityNotes: ["Admin manages all data."],
+    integrations: "None.",
+    acceptanceCriteria: ["Admin can create employees."],
+    clarifications: [],
+  });
+
+  const markdown = formatGeneratedBlueprint(bbpData);
+  assert.deepEqual(generatedBlueprintQualityIssues(markdown), []);
+
+  // Simulate an app plan missing the "employees" page from candidate, relying on the BBP role matrix to restore it.
+  const candidate = {
+    ...basePlan(),
+    pages: [basePlan().pages[0]!],
+    roles: [{ name: "Admin", pages: ["home", "employees"] }],
+  };
+  const repaired = await validateOrRepairGeneratedAppPlan(
+    candidate,
+    async () => candidate,
+    { description: markdown },
+  );
+  assert.deepEqual(repaired.pages.map((p) => p.slug), ["home", "employees"]);
 });

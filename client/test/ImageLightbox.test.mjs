@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { closeImageLightboxOnBackdropClick, openImageLightboxFromClick } from "../src/renderer/imageLightboxInteraction.ts";
+import { extractImageInitials, recordDisplayLabel } from "../src/renderer/imageFallback.ts";
 
 test("opens a lightbox when an image is clicked", () => {
   let opened = false;
@@ -39,4 +40,14 @@ test("keeps the image lightbox open when the image is clicked", () => {
   closeImageLightboxOnBackdropClick({ target: image, currentTarget: backdrop, stopPropagation() {} }, () => { closed = true; });
 
   assert.equal(closed, false);
+});
+
+test("derives garment initials from alt text or bound record data when an image is missing", () => {
+  assert.equal(extractImageInitials("Linen Blazer"), "LB");
+  assert.equal(extractImageInitials("Oversized Trench Coat"), "OT");
+  assert.equal(extractImageInitials("Hoodie"), "HO");
+  assert.equal(extractImageInitials("{{name}}", { productName: "Silk Midi Skirt", price: 120 }), "SM");
+  assert.equal(extractImageInitials("Image attachment", { category: "Outerwear" }), "OU");
+  assert.equal(extractImageInitials("", { recordId: "abc", image: "" }), "IMG");
+  assert.equal(recordDisplayLabel("", { title: "Merino Sweater", imageUrl: "/api/assets/1.png" }), "Merino Sweater");
 });

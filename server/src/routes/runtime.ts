@@ -1,7 +1,7 @@
 import { Router } from "express";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { Types, type FilterQuery } from "mongoose";
+import { Types, type QueryFilter } from "mongoose";
 import { entityFieldNameSchema, entityQueryInputSchema, jsonObjectSchema, type EntityFieldDefinition, type EntityQueryFilter } from "@kritix/shared";
 import { defaultAppPages } from "@kritix/shared";
 import { endUserChangePasswordInputSchema, endUserLoginInputSchema, appPagesSchema, type AppPage } from "@kritix/shared";
@@ -30,7 +30,10 @@ import { createRuntimeEntityRecord, deleteRuntimeEntityRecord, updateRuntimeEnti
 import { runEntityWorkflows } from "../services/workflowEngine.js";
 import { emitRecordChangeNotifications, notificationView } from "../services/appNotifications.js";
 import { buildRecordOwnershipConstraint } from "../services/runtimeDataOwnership.js";
+import { maskRuntimeRecordData as maskRecordData, runtimeRecordView as recordView, type RuntimeEntityRecord } from "../services/runtimeRecordView.js";
 import { AppNotificationModel, type AppNotificationShape } from "../models/AppNotification.js";
+import { AppValueHelpModel } from "../models/AppValueHelp.js";
+import { formatValueHelpQueryLabel } from "../services/valueHelpService.js";
 import { getAppAssetsBucket, supportedImageTypes } from "../assets/gridFs.js";
 import { imageSignatureMatches } from "../assets/imageValidation.js";
 import { setRuntimePageCachePolicy } from "../services/runtimePageCache.js";
@@ -129,8 +132,6 @@ function recordIds(value: unknown): Types.ObjectId[] {
   return values.map(objectId).filter((id): id is Types.ObjectId => id !== null);
 }
 
-type RuntimeEntityRecord = AppRecordShape & { _id: Types.ObjectId };
-
 type RuntimeAccess = { protected: boolean; account: EndUserAccountDocument | null; allowedPageIds: Set<string>; roleIds: string[] };
 type RuntimePermissionRule = {
   canRead: boolean;
@@ -226,12 +227,6 @@ function applyRecordConstraint(filter: Record<string, unknown>, policy: RuntimeD
   return applyConstraint(filter, policy.recordConstraint);
 }
 
-function maskRecordData(record: RuntimeEntityRecord, policy: RuntimeDataPolicy | null): RuntimeEntityRecord {
-  if (!policy) return record;
-  if (!policy.canRead) return { ...record, data: {} };
-  return { ...record, data: Object.fromEntries(Object.entries(record.data).filter(([field]) => policy.readFields.has(field))) };
-}
-
 function assertWritableFields(data: Record<string, unknown>, policy: RuntimeDataPolicy | null): void {
   if (!policy) return;
   const restricted = Object.keys(data).find((field) => !policy.writeFields.has(field));
@@ -270,7 +265,7 @@ async function resolveEntityRelations(appId: Types.ObjectId, workspaceId: Types.
           }
           if (relatedPolicy && !relatedPolicy.canRead) { relations[side.fieldName] = []; continue; }
         }
-        const relatedFilter = applyRecordConstraint({ appId, workspaceId, entityId: side.relatedEntityId, _id: { $in: relatedIds } }, relatedPolicy) as FilterQuery<AppRecordShape>;
+        const relatedFilter = applyRecordConstraint({ appId, workspaceId, entityId: side.relatedEntityId, _id: { $in: relatedIds } }, relatedPolicy) as QueryFilter<AppRecordShape>;
         const relatedRecords = await AppRecordModel.find(relatedFilter).lean();
         relations[side.fieldName] = relatedRecords.map((item) => {
           const masked = maskRecordData(item as RuntimeEntityRecord, relatedPolicy);
@@ -280,15 +275,6 @@ async function resolveEntityRelations(appId: Types.ObjectId, workspaceId: Types.
     }
     return { ...recordView(record), relations };
   }));
-}
-
-function recordView(record: AppRecordShape & { _id: Types.ObjectId }) {
-  return {
-    id: record._id.toString(),
-    data: record.data,
-    createdAt: record.createdAt,
-    updatedAt: record.updatedAt,
-  };
 }
 
 function groupValueLabel(value: unknown): string {
@@ -327,7 +313,7 @@ async function relationGroupLabels(
 
   const relatedIds = groupKeys.map(objectId).filter((id): id is Types.ObjectId => id !== null);
   if (!relatedIds.length) return new Map();
-  const filter = applyRecordConstraint({ appId, workspaceId, entityId: relatedEntityId, _id: { $in: relatedIds } }, policy) as FilterQuery<AppRecordShape>;
+  const filter = applyRecordConstraint({ appId, workspaceId, entityId: relatedEntityId, _id: { $in: relatedIds } }, policy) as QueryFilter<AppRecordShape>;
   const records = await AppRecordModel.find(filter).select({ _id: 1, [`data.${labelField.name}`]: 1 }).lean();
   return new Map(records.map((record) => [record._id.toString(), groupValueLabel(record.data[labelField.name])]));
 }
@@ -642,7 +628,7 @@ router.post(
     if (input.action !== "delete") assertWritableFields(input.data ?? {}, policy);
     if (input.action !== "create" && policy) {
       const actionConstraint = input.action === "update" ? policy.updateConstraint : policy.deleteConstraint;
-      const visibleRecord = await AppRecordModel.exists(applyConstraint({ appId: app._id, workspaceId: app.workspaceId, entityId: runtimeEntity._id, _id: new Types.ObjectId(input.recordId!) }, actionConstraint) as FilterQuery<AppRecordShape>);
+      const visibleRecord = await AppRecordModel.exists(applyConstraint({ appId: app._id, workspaceId: app.workspaceId, entityId: runtimeEntity._id, _id: new Types.ObjectId(input.recordId!) }, actionConstraint) as QueryFilter<AppRecordShape>);
       if (!visibleRecord) throw notFound("Record not found or your role does not allow this action on it.");
     }
 
@@ -698,7 +684,7 @@ router.post(
       })
       : await updateRuntimeEntityRecord(app._id, app.workspaceId, runtimeEntity, input.recordId!, input.data ?? {});
     if (input.action === "create" && policy && Object.keys(policy.createConstraint).length > 0) {
-      const allowed = await AppRecordModel.exists(applyConstraint({ appId: app._id, workspaceId: app.workspaceId, entityId: runtimeEntity._id, _id: record._id }, policy.createConstraint) as FilterQuery<AppRecordShape>);
+      const allowed = await AppRecordModel.exists(applyConstraint({ appId: app._id, workspaceId: app.workspaceId, entityId: runtimeEntity._id, _id: record._id }, policy.createConstraint) as QueryFilter<AppRecordShape>);
       if (!allowed) {
         await deleteRuntimeEntityRecord(app._id, app.workspaceId, runtimeEntity, record._id.toString());
         throw forbidden("The new record does not match your role’s record access filters.");
@@ -744,6 +730,150 @@ router.post(
   }),
 );
 
+async function resolveRuntimeFieldMetadata(
+  app: AppDocument,
+  entity: EntityShape & { _id: Types.ObjectId },
+  access: RuntimeAccess,
+  policy: RuntimeDataPolicy | null,
+) {
+  const fields = entity.fields ?? [];
+  const vhIds = fields
+    .map((field) => field.valueHelpId)
+    .filter((id): id is string => typeof id === "string" && /^[a-f\d]{24}$/i.test(id));
+  const valueHelps = vhIds.length > 0
+    ? await AppValueHelpModel.find({ _id: { $in: vhIds.map((id) => new Types.ObjectId(id)) }, appId: app._id }).lean()
+    : [];
+  const vhById = new Map(valueHelps.map((vh) => [vh._id.toString(), vh]));
+
+  const resolvedOptionsByVhId = new Map<string, {
+    id: string;
+    name: string;
+    type: "vhConfig" | "vhQuery";
+    displayField?: string | undefined;
+    secondaryField?: string | undefined;
+    options: Array<{ value: string; label: string }>;
+  }>();
+
+  for (const vh of valueHelps) {
+    const vhId = vh._id.toString();
+    if (vh.type === "vhConfig") {
+      resolvedOptionsByVhId.set(vhId, {
+        id: vhId,
+        name: vh.name,
+        type: "vhConfig",
+        options: (vh.options ?? []).map((option) => ({
+          value: option.value,
+          label: option.label || option.value,
+        })),
+      });
+      continue;
+    }
+
+    const sourceEntity = vh.sourceEntityId
+      ? await EntityModel.findOne({ _id: vh.sourceEntityId, appId: app._id, workspaceId: app.workspaceId }).lean()
+      : null;
+    if (!sourceEntity) {
+      resolvedOptionsByVhId.set(vhId, {
+        id: vhId,
+        name: vh.name,
+        type: "vhQuery",
+        ...(vh.displayField ? { displayField: vh.displayField } : {}),
+        ...(vh.secondaryField ? { secondaryField: vh.secondaryField } : {}),
+        options: [],
+      });
+      continue;
+    }
+
+    let targetPolicy: RuntimeDataPolicy | null = null;
+    let canReadTarget = true;
+    try {
+      targetPolicy = await runtimeDataPolicy(app, sourceEntity._id, sourceEntity.fields ?? [], access);
+      if (targetPolicy && !targetPolicy.canRead) canReadTarget = false;
+    } catch {
+      canReadTarget = false;
+    }
+
+    if (!canReadTarget) {
+      resolvedOptionsByVhId.set(vhId, {
+        id: vhId,
+        name: vh.name,
+        type: "vhQuery",
+        ...(vh.displayField ? { displayField: vh.displayField } : {}),
+        ...(vh.secondaryField ? { secondaryField: vh.secondaryField } : {}),
+        options: [],
+      });
+      continue;
+    }
+
+    const primaryKeyField = (sourceEntity.fields ?? []).find(
+      (field) => field.primaryKey === true && (!targetPolicy || targetPolicy.readFields.has(field.name)),
+    )?.name ?? null;
+    const filter = applyRecordConstraint(
+      { appId: app._id, workspaceId: app.workspaceId, entityId: sourceEntity._id },
+      targetPolicy,
+    ) as QueryFilter<AppRecordShape>;
+    const targetRecords = await AppRecordModel.find(filter).sort({ createdAt: -1 }).limit(200).lean();
+    const maskedRecords = (targetRecords as RuntimeEntityRecord[]).map((record) => maskRecordData(record, targetPolicy));
+
+    resolvedOptionsByVhId.set(vhId, {
+      id: vhId,
+      name: vh.name,
+      type: "vhQuery",
+      ...(vh.displayField ? { displayField: vh.displayField } : {}),
+      ...(vh.secondaryField ? { secondaryField: vh.secondaryField } : {}),
+      options: maskedRecords.map((record) => ({
+        value: record._id.toString(),
+        label: formatValueHelpQueryLabel(
+          record.data,
+          vh.displayField,
+          vh.secondaryField,
+          primaryKeyField,
+          record._id.toString(),
+        ),
+      })),
+    });
+  }
+
+  return fields.flatMap((field) => {
+    const readable = !policy || policy.readFields.has(field.name);
+    const writable = !policy || policy.writeFields.has(field.name);
+    if (!readable && !writable) return [];
+    const valueHelp = field.valueHelpId ? resolvedOptionsByVhId.get(field.valueHelpId) : undefined;
+    return [{
+      id: field.id,
+      name: field.name,
+      label: field.label,
+      type: field.type,
+      required: field.required,
+      primaryKey: field.primaryKey === true,
+      ...(field.autoNumber ? { autoNumber: field.autoNumber } : {}),
+      ...(field.relationMany !== undefined ? { relationMany: field.relationMany } : {}),
+      ...(valueHelp ? { valueHelp } : {}),
+      readable,
+      writable,
+    }];
+  });
+}
+
+router.get(
+  "/:appSlug/entities/:entityName/fields",
+  asyncHandler(async (request, response) => {
+    const { appSlug, entityName } = parseInput(entityQueryParamsSchema, request.params);
+    const app = await publishedApp(appSlug);
+    const access = await authorizeRuntimeRequest(request, app);
+    const escapedName = escapeRegExp(entityName);
+    const entity = await EntityModel.findOne({ appId: app._id, workspaceId: app.workspaceId, $or: [{ slug: entityName.toLowerCase() }, { name: { $regex: `^${escapedName}$`, $options: "i" } }] });
+    if (!entity) throw notFound("Entity not found in this app.");
+    const runtimeEntity = entity as EntityShape & { _id: Types.ObjectId };
+    const policy = await runtimeDataPolicy(app, runtimeEntity._id, runtimeEntity.fields ?? [], access);
+    if (policy && !policy.canRead && !policy.canCreate && !policy.canUpdate) {
+      throw forbidden("Your roles do not have access to this entity.");
+    }
+    const fields = await resolveRuntimeFieldMetadata(app, runtimeEntity, access, policy);
+    response.status(200).json({ data: { fields } });
+  }),
+);
+
 router.post(
   "/:appSlug/query/:entityName",
   asyncHandler(async (request, response) => {
@@ -784,7 +914,7 @@ router.post(
     const sort: Record<string, 1 | -1> = input.sortBy ? { [`data.${input.sortBy}`]: direction, _id: direction } : { createdAt: direction, _id: direction };
     if (input.sortBy && !fields.has(input.sortBy)) throw badRequest(`“${input.sortBy}” is not a field on ${entity.name}.`);
     if (input.sortBy && policy && !policy.readFields.has(input.sortBy)) throw forbidden(`Your roles cannot sort by the “${input.sortBy}” field.`);
-    const mongoFilter = constrainedFilter as FilterQuery<AppRecordShape>;
+    const mongoFilter = constrainedFilter as QueryFilter<AppRecordShape>;
     if (groupByField) {
       const groups = await AppRecordModel.aggregate<{ _id: unknown; value: number }>([
         { $match: mongoFilter },
@@ -811,23 +941,7 @@ router.post(
     const rows = input.includeRelations
       ? await resolveEntityRelations(app._id, app.workspaceId, entity as EntityShape & { _id: Types.ObjectId }, visibleRecords, access, policy)
       : visibleRecords.map((record) => recordView(record));
-    const fieldMetadata = (entity.fields ?? []).flatMap((field) => {
-      const readable = !policy || policy.readFields.has(field.name);
-      const writable = !policy || policy.writeFields.has(field.name);
-      if (!readable && !writable) return [];
-      return [{
-        id: field.id,
-        name: field.name,
-        label: field.label,
-        type: field.type,
-        required: field.required,
-        primaryKey: field.primaryKey === true,
-        ...(field.autoNumber ? { autoNumber: field.autoNumber } : {}),
-        ...(field.relationMany !== undefined ? { relationMany: field.relationMany } : {}),
-        readable,
-        writable,
-      }];
-    });
+    const fieldMetadata = await resolveRuntimeFieldMetadata(app, entity as EntityShape & { _id: Types.ObjectId }, access, policy);
     const primaryKeyField = (entity.fields ?? []).find((field) => field.primaryKey === true && (!policy || policy.readFields.has(field.name)))?.name ?? null;
     response.status(200).json({ data: {
       records: rows,
@@ -854,7 +968,7 @@ router.get(
     const app = await publishedApp(appSlug);
     await authorizeRuntimeRequest(request, app);
 
-    const filter: FilterQuery<AppRecordShape> = {
+    const filter: QueryFilter<AppRecordShape> = {
       appId: app._id,
       workspaceId: app.workspaceId,
       collectionName,

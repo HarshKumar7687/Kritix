@@ -368,3 +368,72 @@ test("canonicalizes a unique role-slug alias to its declared page without adding
   assert.equal(normalized.pages.length, raw.pages.length);
   assert.deepEqual(generatedBlueprintSemanticIssues(normalized), []);
 });
+
+test("promotes ordinary fields and page bindings that duplicate declared relationship keys", () => {
+  const raw = structuredClone(generatedBlueprintDataSchema.parse(superheroAbilityData));
+  const superhero = raw.entities.find((entity) => entity.name === "Superhero");
+  const ability = raw.entities.find((entity) => entity.name === "Ability");
+  assert.ok(superhero);
+  assert.ok(ability);
+  superhero.fields.push({
+    key: "abilities",
+    label: "Abilities",
+    type: "String",
+    required: false,
+    unique: false,
+    primaryKey: false,
+    autoNumber: { enabled: false, prefix: "", suffix: "", startAt: 1 },
+    description: "Duplicated relation placeholder",
+  });
+  const home = raw.pages.find((page) => page.slug === "home");
+  const manage = raw.pages.find((page) => page.slug === "manage-superheroes");
+  assert.ok(home);
+  assert.ok(manage);
+  home.dataBindings[0]!.fieldKeys.push("abilities");
+  manage.forms[0]!.fieldKeys.push("abilities", "superheroId");
+  manage.components = manage.components.filter((component) => component !== "Form");
+
+  const normalized = normalizeGeneratedBlueprintData(raw);
+
+  assert.deepEqual(generatedBlueprintSemanticIssues(normalized), []);
+  const markdown = formatGeneratedBlueprint(normalized);
+  assert.deepEqual(generatedBlueprintQualityIssues(markdown), []);
+  const normalizedHero = normalized.entities.find((entity) => entity.name === "Superhero");
+  assert.equal(normalizedHero?.fields.some((field) => field.key === "abilities"), false);
+  const normalizedHome = normalized.pages.find((page) => page.slug === "home");
+  assert.equal(normalizedHome?.dataBindings[0]?.relationshipKeys.includes("abilities"), true);
+  assert.equal(normalizedHome?.dataBindings[0]?.fieldKeys.includes("abilities"), false);
+  const normalizedManage = normalized.pages.find((page) => page.slug === "manage-superheroes");
+  assert.equal(normalizedManage?.forms[0]?.fieldKeys.includes("superheroId"), false);
+  assert.equal(normalizedManage?.components.includes("Form"), true);
+});
+
+test("reconciles undeclared, aliased, and self-plural relationshipKeys in page bindings", () => {
+  const raw = structuredClone(generatedBlueprintDataSchema.parse(superheroAbilityData));
+  raw.entities.push({
+    name: "Team",
+    fields: [
+      { key: "teamId", label: "Team ID", type: "String", required: true, unique: true, primaryKey: true, autoNumber: { enabled: false, prefix: "", suffix: "", startAt: 1 }, description: "Internal key." },
+      { key: "teamName", label: "Team Name", type: "String", required: true, unique: true, primaryKey: false, autoNumber: { enabled: false, prefix: "", suffix: "", startAt: 1 }, description: "Team name." },
+    ],
+  });
+  const home = raw.pages.find((page) => page.slug === "home");
+  const abilityPage = raw.pages.find((page) => page.slug === "ability-library");
+  assert.ok(home);
+  assert.ok(abilityPage);
+  // Hero -> Team is undeclared in relationships, Hero -> Ability already exists as "abilities"
+  home.dataBindings[0]!.relationshipKeys.push("team", "ability");
+  // Hallucinated self-plural key "Ability.abilities" -> wait "ability" vs "abilities" (Hero has abilities, Ability has superheroes; "abilityItems" or "ability" self-plural)
+  abilityPage.dataBindings[0]!.relationshipKeys.push("ability");
+
+  const normalized = normalizeGeneratedBlueprintData(raw);
+
+  assert.deepEqual(generatedBlueprintSemanticIssues(normalized), []);
+  const markdown = formatGeneratedBlueprint(normalized);
+  assert.deepEqual(generatedBlueprintQualityIssues(markdown), []);
+  const normalizedHome = normalized.pages.find((page) => page.slug === "home");
+  assert.equal(normalizedHome?.dataBindings[0]?.relationshipKeys.includes("team"), true);
+  assert.equal(normalizedHome?.dataBindings[0]?.relationshipKeys.includes("abilities"), true);
+  const normalizedAbility = normalized.pages.find((page) => page.slug === "ability-library");
+  assert.equal(normalizedAbility?.dataBindings[0]?.relationshipKeys.includes("ability"), false);
+});

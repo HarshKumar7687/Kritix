@@ -1,5 +1,5 @@
 import { Component, useCallback, useEffect, useMemo, useState, type ChangeEvent, type ErrorInfo, type FormEvent, type ReactNode } from "react";
-import { defaultAppPages, entityFieldTypes, entityPrimaryKeyTypes, type EndUserAccountDefinition, type EntityAttachmentValue, type EntityFieldDefinition, type EntityFieldType, type EntityLocationValue, type EntityPrimaryKeyType, type EntityRelationship, type RelationshipType } from "@kritix/shared";
+import { defaultAppPages, entityFieldTypes, entityPrimaryKeyTypes, type AppValueHelpDefinition, type EndUserAccountDefinition, type EntityAttachmentValue, type EntityFieldDefinition, type EntityFieldType, type EntityLocationValue, type EntityPrimaryKeyType, type EntityRelationship, type RelationshipType } from "@kritix/shared";
 import { apiRequest } from "../api/client.js";
 import { useAuth } from "../auth/AuthContext.js";
 import { AppearanceToggle, useStudioAppearance } from "./StudioAppearance.js";
@@ -8,6 +8,7 @@ import { AccessStudio } from "./AccessStudio.js";
 import { AppModeSwitchbar } from "./AppModeSwitchbar.js";
 import { AppVersionHistory } from "./AppVersionHistory.js";
 import { AppFileStorage } from "./AppFileStorage.js";
+import { ValueHelpStudio } from "./ValueHelpStudio.js";
 import { WorkflowStudio } from "./WorkflowStudio.js";
 
 type BackendEntity = {
@@ -30,7 +31,7 @@ type BackendRecord = {
 };
 type LocationDraft = { latitude: string; longitude: string; address: string };
 type RecordsResponse = { records: BackendRecord[]; page: number; pageSize: number; total: number; totalPages: number };
-type BackendTab = "entities" | "relationships" | "records" | "access" | "workflows" | "files" | "history";
+type BackendTab = "entities" | "relationships" | "valueHelps" | "records" | "access" | "workflows" | "files" | "history";
 type EntityDialog = { kind: "create" } | { kind: "rename"; entity: BackendEntity };
 type AutoNumberDraft = { prefix: string; suffix: string; startAt: string };
 type FieldDraft = {
@@ -49,6 +50,7 @@ type FieldDraft = {
   maxLength: string;
   relationEntityId: string;
   relationMany: boolean;
+  valueHelpId: string;
   autoNumber: AutoNumberDraft | null;
 };
 type RelationshipDraft = {
@@ -61,7 +63,7 @@ type RelationshipDraft = {
   inverseFieldName: string;
 };
 
-const blankField = (): FieldDraft => ({ name: "", label: "", type: "String", required: false, unique: false, primaryKey: false, defaultText: "", description: "", min: "", max: "", minLength: "", maxLength: "", relationEntityId: "", relationMany: false, autoNumber: null });
+const blankField = (): FieldDraft => ({ name: "", label: "", type: "String", required: false, unique: false, primaryKey: false, defaultText: "", description: "", min: "", max: "", minLength: "", maxLength: "", relationEntityId: "", relationMany: false, valueHelpId: "", autoNumber: null });
 const blankRelationship = (): RelationshipDraft => ({ name: "", sourceEntityId: "", targetEntityId: "", type: "one-to-many", fieldName: "", inverseFieldName: "" });
 
 function dialogShell(title: string, children: ReactNode, onClose: () => void, danger = false) {
@@ -74,10 +76,14 @@ function valueToText(value: unknown): string {
   return JSON.stringify(value, null, 2);
 }
 
-function fieldDescription(field: EntityFieldDefinition): string {
+function fieldDescription(field: EntityFieldDefinition, valueHelpById?: Map<string, AppValueHelpDefinition>): string {
   const parts = [field.required ? "Required" : "Optional", field.unique ? "Unique" : ""].filter(Boolean);
   if (field.autoNumber) parts.push(`Auto number from ${field.autoNumber.startAt}`);
   if (field.type === "Relation") parts.push(field.relationMany ? "Multiple references" : "Single reference");
+  if (field.valueHelpId) {
+    const vh = valueHelpById?.get(field.valueHelpId);
+    if (vh) parts.push(`${vh.type === "vhConfig" ? "VH Config" : "VH Query"}: ${vh.name}`);
+  }
   if (field.validation?.min !== undefined || field.validation?.max !== undefined) parts.push(`${field.validation.min ?? "−∞"} to ${field.validation.max ?? "∞"}`);
   if (field.validation?.minLength !== undefined || field.validation?.maxLength !== undefined) parts.push(`${field.validation.minLength ?? 0}–${field.validation.maxLength ?? "∞"} chars`);
   return parts.join(" · ");
@@ -108,8 +114,8 @@ function AutoNumberSettingsDialog({
 }
 
 function FieldDialog({
-  draft, entities, hasPrimaryKey, onClose, onSave,
-}: { draft: FieldDraft; entities: BackendEntity[]; hasPrimaryKey: boolean; onClose: () => void; onSave: (draft: FieldDraft) => Promise<void> }) {
+  draft, entities, valueHelps, hasPrimaryKey, onClose, onSave,
+}: { draft: FieldDraft; entities: BackendEntity[]; valueHelps: AppValueHelpDefinition[]; hasPrimaryKey: boolean; onClose: () => void; onSave: (draft: FieldDraft) => Promise<void> }) {
   const [value, setValue] = useState(draft);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
@@ -124,12 +130,42 @@ function FieldDialog({
   };
   const showsNumberRules = value.type === "Number";
   const showsTextRules = value.type === "String" || value.type === "Email";
+  const compatibleValueHelps = value.autoNumber
+    ? []
+    : value.type === "Relation"
+      ? valueHelps.filter((vh) => vh.type === "vhQuery" && vh.sourceEntityId === value.relationEntityId)
+      : ["String", "Number", "Email"].includes(value.type)
+        ? valueHelps.filter((vh) => vh.type === "vhConfig")
+        : [];
+  const showsValueHelp = !value.autoNumber && (["String", "Number", "Email"].includes(value.type) || (value.type === "Relation" && Boolean(value.relationEntityId)));
   const defaultType = value.type === "Number" ? "number" : value.type === "Date" ? "date" : value.type === "Boolean" ? "boolean" : ["Object", "Array", "Attachment", "Location"].includes(value.type) ? "json" : "text";
   return <>{dialogShell(draft.id ? "Edit field" : "Add a field", <form className="backend-form" onSubmit={(event) => void submit(event)}>
     <div className="backend-form-grid"><label>Field name<input autoFocus required value={value.name} placeholder="first_name" onChange={(event) => set("name", event.currentTarget.value)} /><small>Use letters, numbers, and underscores; begin with a letter.</small></label><label>Display label<input required value={value.label} placeholder="First name" onChange={(event) => set("label", event.currentTarget.value)} /></label></div>
-    <label>Field type<select value={value.type === "Attachment" ? "File/Image" : value.type} onChange={(event) => { const type = event.currentTarget.value as EntityFieldType; setValue((current) => ({ ...current, type, autoNumber: type === "String" ? current.autoNumber : null })); }}>{entityFieldTypes.filter((type) => type !== "Attachment").map((type) => <option key={type} value={type} disabled={value.primaryKey && !entityPrimaryKeyTypes.includes(type as EntityPrimaryKeyType)}>{type}</option>)}</select></label>
-    {value.type === "Relation" && <div className="backend-form-grid"><label>Related entity<select required value={value.relationEntityId} onChange={(event) => set("relationEntityId", event.currentTarget.value)}><option value="">Choose an entity</option>{entities.map((entity) => <option key={entity.id} value={entity.id}>{entity.name}</option>)}</select></label><label className="backend-check-field"><input type="checkbox" checked={value.relationMany} onChange={(event) => set("relationMany", event.currentTarget.checked)} /><span>Allow multiple related records</span></label></div>}
+    <label>Field type<select value={value.type === "Attachment" ? "File/Image" : value.type} onChange={(event) => { const type = event.currentTarget.value as EntityFieldType; setValue((current) => ({ ...current, type, autoNumber: type === "String" ? current.autoNumber : null, valueHelpId: "" })); }}>{entityFieldTypes.filter((type) => type !== "Attachment").map((type) => <option key={type} value={type} disabled={value.primaryKey && !entityPrimaryKeyTypes.includes(type as EntityPrimaryKeyType)}>{type}</option>)}</select></label>
+    {value.type === "Relation" && <div className="backend-form-grid"><label>Related entity<select required value={value.relationEntityId} onChange={(event) => { const relationEntityId = event.currentTarget.value; setValue((current) => ({ ...current, relationEntityId, valueHelpId: "" })); }}><option value="">Choose an entity</option>{entities.map((entity) => <option key={entity.id} value={entity.id}>{entity.name}</option>)}</select></label><label className="backend-check-field"><input type="checkbox" checked={value.relationMany} onChange={(event) => set("relationMany", event.currentTarget.checked)} /><span>Allow multiple related records</span></label></div>}
     {value.type === "String" && <div className="backend-auto-number-toggle"><label className="backend-check-field"><input type="checkbox" checked={value.autoNumber !== null} onChange={(event) => { if (event.currentTarget.checked) setAutoNumberDialog(true); else { set("autoNumber", null); set("defaultText", ""); } }} /><span>Auto number</span></label>{value.autoNumber && <button type="button" className="backend-button secondary" onClick={() => setAutoNumberDialog(true)}>Configure…</button>}</div>}
+    {showsValueHelp && (
+      <label>
+        {value.type === "Relation" ? "Value Help Query (VH Query)" : "Value Help Config (VH Config)"}
+        <select value={compatibleValueHelps.some((vh) => vh.id === value.valueHelpId) ? value.valueHelpId : ""} onChange={(event) => set("valueHelpId", event.currentTarget.value)}>
+          <option value="">None (standard input)</option>
+          {compatibleValueHelps.map((vh) => (
+            <option key={vh.id} value={vh.id}>
+              {vh.name}{vh.type === "vhQuery" && vh.displayField ? ` (displays ${vh.displayField})` : ` (${vh.options.length} values)`}
+            </option>
+          ))}
+        </select>
+        <small>
+          {compatibleValueHelps.length === 0
+            ? value.type === "Relation"
+              ? "Create a VH Query targeting this entity in the Value helps tab to display a friendly field instead of record IDs."
+              : "Create a VH Config option list in the Value helps tab to make this field a selectable dropdown."
+            : value.type === "Relation"
+              ? "Displays the VH Query’s denormalized field while storing only the relation key."
+              : "Users select from this VH Config’s predefined values."}
+        </small>
+      </label>
+    )}
     {value.autoNumber && <p className="backend-dialog-note">Required and unique · starts at {value.autoNumber.startAt} · generated when a record is created.</p>}
     {!value.autoNumber && (defaultType === "json" ? <label>Default value (JSON)<textarea rows={3} value={value.defaultText} placeholder={value.type === "Array" || value.type === "Attachment" ? "[]" : value.type === "Location" ? '{"latitude":37.7749,"longitude":-122.4194}' : "{}"} onChange={(event) => set("defaultText", event.currentTarget.value)} /></label> : value.type === "Boolean" ? <label>Default value<select value={value.defaultText} onChange={(event) => set("defaultText", event.currentTarget.value)}><option value="">No default</option><option value="true">True</option><option value="false">False</option></select></label> : <label>Default value<input type={defaultType} value={value.defaultText} placeholder="Optional" onChange={(event) => set("defaultText", event.currentTarget.value)} /></label>)}
     {!value.autoNumber && (showsNumberRules || showsTextRules) && <fieldset className="backend-validation"><legend>Validation rules</legend><div className="backend-form-grid">{showsNumberRules ? <><label>Minimum<input type="number" value={value.min} onChange={(event) => set("min", event.currentTarget.value)} /></label><label>Maximum<input type="number" value={value.max} onChange={(event) => set("max", event.currentTarget.value)} /></label></> : <><label>Minimum length<input type="number" min="0" value={value.minLength} onChange={(event) => set("minLength", event.currentTarget.value)} /></label><label>Maximum length<input type="number" min="0" value={value.maxLength} onChange={(event) => set("maxLength", event.currentTarget.value)} /></label></>}</div></fieldset>}
@@ -139,7 +175,7 @@ function FieldDialog({
     {!value.primaryKey && hasPrimaryKey && <p className="backend-dialog-note">Making this the primary key will replace the current one. Existing records must have a value in this field, and all values must be unique.</p>}
     {error && <p className="backend-form-error" role="alert">{error}</p>}
     <div className="backend-dialog-actions"><button type="button" className="backend-button secondary" onClick={onClose} disabled={saving}>Cancel</button><button type="submit" className="backend-button primary" disabled={saving}>{saving ? "Saving…" : draft.id ? "Save field" : "Add field"}</button></div>
-  </form>, onClose)}{autoNumberDialog && <AutoNumberSettingsDialog initial={value.autoNumber} fieldType={value.type} onClose={() => setAutoNumberDialog(false)} onSave={(settings) => { setValue((current) => ({ ...current, autoNumber: settings, required: true, unique: true, defaultText: "" })); setAutoNumberDialog(false); }} />}</>;
+  </form>, onClose)}{autoNumberDialog && <AutoNumberSettingsDialog initial={value.autoNumber} fieldType={value.type} onClose={() => setAutoNumberDialog(false)} onSave={(settings) => { setValue((current) => ({ ...current, autoNumber: settings, required: true, unique: true, defaultText: "", valueHelpId: "" })); setAutoNumberDialog(false); }} />}</>;
 }
 
 function RelationshipDialog({ draft, entities, onClose, onSave }: { draft: RelationshipDraft; entities: BackendEntity[]; onClose: () => void; onSave: (draft: RelationshipDraft) => Promise<void> }) {
@@ -182,8 +218,8 @@ function recordInitialValues(entity: BackendEntity, record?: BackendRecord): Rec
 }
 
 function RecordDialog({
-  appId, entity, record, entities, endUsers, token, onClose, onSaved,
-}: { appId: string; entity: BackendEntity; record?: BackendRecord | undefined; entities: BackendEntity[]; endUsers: EndUserAccountDefinition[]; token: string; onClose: () => void; onSaved: () => void }) {
+  appId, entity, record, entities, valueHelps, endUsers, token, onClose, onSaved,
+}: { appId: string; entity: BackendEntity; record?: BackendRecord | undefined; entities: BackendEntity[]; valueHelps: AppValueHelpDefinition[]; endUsers: EndUserAccountDefinition[]; token: string; onClose: () => void; onSaved: () => void }) {
   const [values, setValues] = useState<Record<string, unknown>>(() => recordInitialValues(entity, record));
   const [ownerEndUserId, setOwnerEndUserId] = useState<string>(record?.ownerEndUserId ?? "");
   const [relationOptions, setRelationOptions] = useState<Record<string, BackendRecord[]>>({});
@@ -293,14 +329,44 @@ function RecordDialog({
       }
       if (field.type === "Relation") {
         const options = relationOptions[field.name] ?? [];
+        const vh = field.valueHelpId ? valueHelps.find((item) => item.id === field.valueHelpId && item.type === "vhQuery") : undefined;
         const isMany = field.relationMany === true;
         const selected = isMany ? (Array.isArray(value) ? value : []) : String(value ?? "");
-        return <label key={field.id}>{label}<select required={field.required} multiple={isMany} value={selected} onChange={(event) => setValue(field.name, isMany ? Array.from(event.currentTarget.selectedOptions, (option) => option.value) : event.currentTarget.value)}><option value="" disabled={isMany}>Choose related records</option>{options.map((item) => <option key={item.id} value={item.id}>{String(item.data.name ?? item.data.title ?? item.data.label ?? item.id)}</option>)}</select>{options.length === 0 && <small>No related records exist yet.</small>}</label>;
+        const optionLabel = (item: BackendRecord): string => {
+          if (vh?.displayField) {
+            const primary = item.data[vh.displayField];
+            const secondary = vh.secondaryField ? item.data[vh.secondaryField] : undefined;
+            const primaryText = primary !== undefined && primary !== null && String(primary).trim() ? String(primary).trim() : "";
+            const secondaryText = secondary !== undefined && secondary !== null && String(secondary).trim() ? String(secondary).trim() : "";
+            if (primaryText && secondaryText) return `${primaryText} (${secondaryText})`;
+            if (primaryText) return primaryText;
+          }
+          return String(item.data.name ?? item.data.title ?? item.data.label ?? item.id);
+        };
+        return <label key={field.id}>{label}<select required={field.required} multiple={isMany} value={selected} onChange={(event) => setValue(field.name, isMany ? Array.from(event.currentTarget.selectedOptions, (option) => option.value) : event.currentTarget.value)}><option value="" disabled={isMany}>{vh ? `Select via ${vh.name}` : "Choose related records"}</option>{options.map((item) => <option key={item.id} value={item.id}>{optionLabel(item)}</option>)}</select>{vh?.displayField && <small>VH Query displays <code>{vh.displayField}</code> while saving relation reference.</small>}{options.length === 0 && <small>No related records exist yet.</small>}</label>;
       }
       if (field.type === "File/Image") {
         const uploadedImage = typeof value === "object" && value !== null && !Array.isArray(value) ? value as EntityAttachmentValue : undefined;
         const imageUrl = uploadedImage?.url ?? (typeof value === "string" ? value : "");
         return <div className="backend-file-field" key={field.id}><label>{label}<input type="text" required={field.required} value={imageUrl} placeholder="Image URL or /api/assets/..." onChange={(event) => setValue(field.name, event.currentTarget.value)} /></label><label className="backend-file-upload">{uploadingField === field.name ? "Uploading image…" : "Upload an image"}<input type="file" accept="image/jpeg,image/png,image/webp,image/gif,image/avif" disabled={uploadingField !== null} onChange={(event) => { const file = event.currentTarget.files?.[0]; event.currentTarget.value = ""; if (file) void uploadFieldImage(field, file); }} /></label><small>One image · JPEG, PNG, WebP, GIF, or AVIF · maximum 5 MB</small>{imageUrl && <img className="backend-file-preview" src={imageUrl} alt={`Preview of ${field.label}`} />}</div>;
+      }
+      const vhConfig = field.valueHelpId ? valueHelps.find((item) => item.id === field.valueHelpId && item.type === "vhConfig") : undefined;
+      if (vhConfig) {
+        const current = String(value ?? "");
+        return (
+          <label key={field.id}>
+            {label}
+            <select required={field.required} value={current} onChange={(event) => setValue(field.name, event.currentTarget.value)}>
+              <option value="">Select {field.label}</option>
+              {vhConfig.options.map((option) => (
+                <option key={option.value} value={option.value}>
+                  {option.label ? `${option.label} (${option.value})` : option.value}
+                </option>
+              ))}
+            </select>
+            <small>VH Config: {vhConfig.name}</small>
+          </label>
+        );
       }
       const inputType = field.type === "Number" ? "number" : field.type === "Email" ? "email" : field.type === "Date" ? "date" : "text";
       const current = field.type === "Date" ? String(value ?? "").slice(0, 10) : String(value ?? "");
@@ -333,6 +399,7 @@ function fieldDraftFromField(field: EntityFieldDefinition): FieldDraft {
     minLength: field.validation?.minLength === undefined ? "" : String(field.validation.minLength),
     maxLength: field.validation?.maxLength === undefined ? "" : String(field.validation.maxLength),
     relationEntityId: field.relationEntityId ?? "", relationMany: field.relationMany === true,
+    valueHelpId: field.valueHelpId ?? "",
     autoNumber: field.autoNumber ? { prefix: field.autoNumber.prefix, suffix: field.autoNumber.suffix, startAt: String(field.autoNumber.startAt) } : null,
   };
 }
@@ -347,6 +414,7 @@ function fieldDraftToBody(draft: FieldDraft): Record<string, unknown> {
     body.relationEntityId = draft.relationEntityId;
     body.relationMany = draft.relationMany;
   }
+  if (!draft.autoNumber && draft.valueHelpId) body.valueHelpId = draft.valueHelpId;
   if (draft.autoNumber) body.autoNumber = { prefix: draft.autoNumber.prefix, suffix: draft.autoNumber.suffix, startAt: Number(draft.autoNumber.startAt) };
   if (!draft.autoNumber && draft.defaultText.trim()) {
     if (draft.type === "Number") body.defaultValue = Number(draft.defaultText);
@@ -367,7 +435,8 @@ function fieldDraftToBody(draft: FieldDraft): Record<string, unknown> {
   return body;
 }
 
-function fieldValueLabel(field: EntityFieldDefinition, value: unknown, record: BackendRecord): string {
+function fieldValueLabel(field: EntityFieldDefinition, value: unknown, record: BackendRecord, valueHelpById?: Map<string, AppValueHelpDefinition>): string {
+  const vh = field.valueHelpId ? valueHelpById?.get(field.valueHelpId) : undefined;
   if (field.type === "Boolean") return value === true ? "Yes" : value === false ? "No" : "—";
   if (field.type === "File/Image") {
     if (typeof value === "string") return value || "—";
@@ -378,8 +447,18 @@ function fieldValueLabel(field: EntityFieldDefinition, value: unknown, record: B
   }
   if (field.type === "Attachment" && Array.isArray(value)) return `${value.length} image${value.length === 1 ? "" : "s"}`;
   if (field.type === "Relation") {
-    const labels = record.relations?.[field.name]?.map((related) => String(related.data.name ?? related.data.title ?? related.data.label ?? related.id));
+    const labels = record.relations?.[field.name]?.map((related) => {
+      if (vh?.type === "vhQuery" && vh.displayField) {
+        const displayVal = related.data[vh.displayField];
+        if (displayVal !== undefined && displayVal !== null && String(displayVal).trim()) return String(displayVal);
+      }
+      return String(related.data.name ?? related.data.title ?? related.data.label ?? related.id);
+    });
     if (labels?.length) return labels.join(", ");
+  }
+  if (vh?.type === "vhConfig" && value !== undefined && value !== null && value !== "") {
+    const match = vh.options.find((opt) => opt.value === String(value));
+    if (match?.label) return match.label;
   }
   if (value === undefined || value === null || value === "") return "—";
   if (typeof value === "object") return JSON.stringify(value);
@@ -447,6 +526,7 @@ export function BackendStudio({ app }: { app: StudioApp }) {
   const [tab, setTab] = useState<BackendTab>("entities");
   const [entities, setEntities] = useState<BackendEntity[]>([]);
   const [relationships, setRelationships] = useState<EntityRelationship[]>([]);
+  const [valueHelps, setValueHelps] = useState<AppValueHelpDefinition[]>([]);
   const [endUsers, setEndUsers] = useState<EndUserAccountDefinition[]>([]);
   const [selectedEntityId, setSelectedEntityId] = useState("");
   const [entitySearch, setEntitySearch] = useState("");
@@ -474,15 +554,18 @@ export function BackendStudio({ app }: { app: StudioApp }) {
 
   const selectedEntity = entities.find((entity) => entity.id === selectedEntityId) ?? entities[0];
   const primaryKeyField = selectedEntity?.fields.find((field) => field.primaryKey === true);
+  const valueHelpById = useMemo(() => new Map(valueHelps.map((vh) => [vh.id, vh])), [valueHelps]);
   const refreshMetadata = useCallback(async (): Promise<void> => {
     if (!token) return;
-    const [entityResult, relationshipResult, endUserResult] = await Promise.all([
+    const [entityResult, relationshipResult, valueHelpResult, endUserResult] = await Promise.all([
       apiRequest<{ entities: BackendEntity[] }>(`/api/apps/${app.id}/entities`, {}, token),
       apiRequest<{ relationships: EntityRelationship[] }>(`/api/apps/${app.id}/relationships`, {}, token),
+      apiRequest<{ valueHelps: AppValueHelpDefinition[] }>(`/api/apps/${app.id}/value-helps`, {}, token).catch(() => ({ valueHelps: [] })),
       apiRequest<{ accounts: EndUserAccountDefinition[] }>(`/api/apps/${app.id}/end-users`, {}, token).catch(() => ({ accounts: [] })),
     ]);
     setEntities(entityResult.entities);
     setRelationships(relationshipResult.relationships);
+    setValueHelps(valueHelpResult.valueHelps);
     setEndUsers(endUserResult.accounts);
     setSelectedEntityId((current) => entityResult.entities.some((entity) => entity.id === current) ? current : entityResult.entities[0]?.id ?? "");
   }, [app.id, token]);
@@ -597,6 +680,7 @@ export function BackendStudio({ app }: { app: StudioApp }) {
   const tabs: Array<{ id: BackendTab; label: string; glyph: string; badge?: number }> = [
     { id: "entities", label: "Entities", glyph: "▦", badge: entities.length },
     { id: "relationships", label: "Relationships", glyph: "⌁", badge: relationships.length },
+    { id: "valueHelps", label: "Value helps", glyph: "❖", badge: valueHelps.length },
     { id: "records", label: "Data records", glyph: "▤", badge: totalRecordsCount },
     { id: "access", label: "Roles & access", glyph: "♙", badge: endUsers.length },
     { id: "workflows", label: "Workflows", glyph: "⟳" },
@@ -632,7 +716,7 @@ export function BackendStudio({ app }: { app: StudioApp }) {
       <nav className="backend-tabs" aria-label="Backend sections">{tabs.map((item) => <button type="button" key={item.id} className={tab === item.id ? "is-active" : ""} aria-current={tab === item.id ? "page" : undefined} onClick={() => setTab(item.id)}><span>{item.glyph}</span>{item.label}{item.badge !== undefined && <i>{item.badge}</i>}</button>)}</nav>
       {error && <div className="backend-alert" role="alert"><span>{error}</span><button type="button" onClick={() => setError("")}>Dismiss</button></div>}
       {notice && <div className="backend-notice" role="status">✓ {notice}</div>}
-      {loading ? <div className="backend-loading"><span className="workspace-spinner" /><p>Loading backend metadata…</p></div> : <BackendTabErrorBoundary resetKey={`${app.id}:${tab}`}>{tab === "history" ? <AppVersionHistory app={app} token={token} /> : tab === "files" ? <AppFileStorage appId={app.id} token={token} /> : tab === "access" ? <AccessStudio appId={app.id} appSlug={app.slug} isPublished={app.isPublished} pages={app.pages?.length ? app.pages : defaultAppPages(app.ast)} token={token ?? ""} /> : tab === "workflows" ? <WorkflowStudio appId={app.id} token={token ?? ""} /> : tab === "entities" ? <section className="backend-content">
+      {loading ? <div className="backend-loading"><span className="workspace-spinner" /><p>Loading backend metadata…</p></div> : <BackendTabErrorBoundary resetKey={`${app.id}:${tab}`}>{tab === "history" ? <AppVersionHistory app={app} token={token} /> : tab === "files" ? <AppFileStorage appId={app.id} token={token} /> : tab === "access" ? <AccessStudio appId={app.id} appSlug={app.slug} isPublished={app.isPublished} pages={app.pages?.length ? app.pages : defaultAppPages(app.ast)} token={token ?? ""} /> : tab === "workflows" ? <WorkflowStudio appId={app.id} token={token ?? ""} /> : tab === "valueHelps" ? <ValueHelpStudio appId={app.id} token={token ?? ""} entities={entities} valueHelps={valueHelps} onChanged={refreshMetadata} /> : tab === "entities" ? <section className="backend-content">
         <aside className="backend-entity-sidebar"><div className="backend-panel-heading"><div><small>DATA MODEL</small><h2>Entities <span>{entities.length}</span></h2></div><button type="button" className="backend-icon-button" onClick={openCreateEntity} aria-label="Create entity" title="Create entity">＋</button></div><label className="backend-search"><span>⌕</span><input value={entitySearch} onChange={(event) => setEntitySearch(event.currentTarget.value)} placeholder="Search entities" aria-label="Search entities" /></label><div className="backend-entity-list">{filteredEntities.map((entity) => <button type="button" key={entity.id} className={`backend-entity-item${selectedEntity?.id === entity.id ? " is-active" : ""}`} onClick={() => setSelectedEntityId(entity.id)}><span className="backend-entity-glyph">▦</span><span><strong>{entity.name}</strong><small>{entity.fields.length} fields · {entity.recordCount} records</small></span><b>›</b></button>)}{filteredEntities.length === 0 && <p className="backend-empty-small">{entities.length ? "No matching entities." : "Create your first entity to define app data."}</p>}</div><button type="button" className="backend-create-entity" onClick={openCreateEntity}>＋ Create entity</button></aside>
         <section className="backend-main-panel">
           {selectedEntity ? <>
@@ -640,13 +724,13 @@ export function BackendStudio({ app }: { app: StudioApp }) {
             <div className="backend-section-heading"><div><h3>Fields</h3><p>Shape and validation rules for records in this entity.</p></div><button type="button" className="backend-button primary" onClick={() => setFieldDialog(blankField())}>＋ Add field</button></div>
             <div className="backend-table-scroll"><table className="backend-table"><thead><tr><th>Field</th><th>Type</th><th>Rules</th><th>Default</th><th aria-label="Actions" /></tr></thead><tbody>
               {!selectedEntity.fields.some((field) => field.primaryKey) && <tr className="backend-system-field"><td><strong>Record ID</strong><small>Internal MongoDB identifier</small></td><td><span className="backend-type-pill">ObjectId</span></td><td>Required · Unique</td><td>Generated automatically</td><td><span className="backend-locked">System</span></td></tr>}
-              {selectedEntity.fields.map((field) => <tr key={field.id}><td><strong>{field.label}{field.primaryKey && <span className="backend-primary-key-chip">Primary key</span>}</strong><small>{field.name}{field.description ? ` · ${field.description}` : ""}</small></td><td><span className="backend-type-pill">{field.type === "Attachment" ? "File/Image" : field.type}</span></td><td>{fieldDescription(field)}</td><td className="backend-default-value">{field.defaultValue === undefined ? "—" : valueToText(field.defaultValue)}</td><td><div className="backend-row-actions"><button type="button" onClick={() => setFieldDialog(fieldDraftFromField(field))} aria-label={`Edit ${field.label}`}>Edit</button><button type="button" className="is-danger" onClick={() => void deleteField(field)} aria-label={`Delete ${field.label}`}>Delete</button></div></td></tr>)}
+              {selectedEntity.fields.map((field) => <tr key={field.id}><td><strong>{field.label}{field.primaryKey && <span className="backend-primary-key-chip">Primary key</span>}</strong><small>{field.name}{field.description ? ` · ${field.description}` : ""}</small></td><td><span className="backend-type-pill">{field.type === "Attachment" ? "File/Image" : field.type}</span></td><td>{fieldDescription(field, valueHelpById)}</td><td className="backend-default-value">{field.defaultValue === undefined ? "—" : valueToText(field.defaultValue)}</td><td><div className="backend-row-actions"><button type="button" onClick={() => setFieldDialog(fieldDraftFromField(field))} aria-label={`Edit ${field.label}`}>Edit</button><button type="button" className="is-danger" onClick={() => void deleteField(field)} aria-label={`Delete ${field.label}`}>Delete</button></div></td></tr>)}
             </tbody></table></div>
             {selectedEntity.fields.length === 0 && <div className="backend-empty-state"><span>✦</span><h3>Define your first field</h3><p>Add fields such as names, dates, statuses, and relationships. Every record also has an internal ID.</p><button type="button" className="backend-button primary" onClick={() => setFieldDialog(blankField())}>＋ Add a field</button></div>}
           </> : <div className="backend-empty-state"><span>▦</span><h3>No entity selected</h3><p>Create an entity to start defining your app’s data.</p><button type="button" className="backend-button primary" onClick={openCreateEntity}>＋ Create entity</button></div>}
         </section>
       </section> : tab === "relationships" ? <section className="backend-section-panel"><div className="backend-section-heading"><div><p className="backend-eyebrow">ENTITY CONNECTIONS</p><h2>Relationship designer</h2><p>Connect records across entities or within the same entity. Many-to-many links use a separate junction store.</p></div><button type="button" className="backend-button primary" disabled={entities.length === 0} onClick={() => setRelationshipDialog({ ...blankRelationship(), sourceEntityId: entities[0]?.id ?? "", targetEntityId: entities[1]?.id ?? entities[0]?.id ?? "" })}>＋ Add relationship</button></div><RelationshipGraph entities={entities} relationships={relationships} />{relationships.length > 0 ? <div className="backend-relationship-list">{relationships.map((relationship) => <article className="backend-relationship-card" key={relationship.id}><span className="backend-relationship-glyph">⌁</span><div><strong>{relationship.name}</strong><p>{entities.find((entity) => entity.id === relationship.sourceEntityId)?.name ?? "Unknown entity"}.<code>{relationship.fieldName}</code> <span>→</span> {entities.find((entity) => entity.id === relationship.targetEntityId)?.name ?? "Unknown entity"}{relationship.inverseFieldName && <small> · inverse <code>{relationship.inverseFieldName}</code></small>}</p></div><span className="backend-type-pill">{relationship.type}</span><div className="backend-row-actions"><button type="button" onClick={() => setRelationshipDialog({ id: relationship.id, name: relationship.name, sourceEntityId: relationship.sourceEntityId, targetEntityId: relationship.targetEntityId, type: relationship.type, fieldName: relationship.fieldName, inverseFieldName: relationship.inverseFieldName ?? "" })}>Edit</button><button type="button" className="is-danger" onClick={() => setDeletingRelationship(relationship)}>Delete</button></div></article>)}</div> : <div className="backend-empty-state compact"><span>⌁</span><h3>No relationships yet</h3><p>Connect records across entities or within the same entity to make related records available to your app.</p>{entities.length === 0 && <small>Create an entity first.</small>}</div>}</section> : <section className="backend-section-panel"><div className="backend-section-heading"><div><p className="backend-eyebrow">APP DATA</p><h2>Data records</h2><p>Browse, filter, sort, and edit records using each entity’s fields.</p></div><button type="button" className="backend-button primary" disabled={!selectedEntity} onClick={() => setRecordDialog("new")}>＋ Add record</button></div><div className="backend-record-toolbar"><label>Entity<select value={selectedEntity?.id ?? ""} onChange={(event) => { setSelectedEntityId(event.currentTarget.value); setRecords((current) => ({ ...current, page: 1 })); }}><option value="">Choose an entity</option>{entities.map((entity) => <option key={entity.id} value={entity.id}>{entity.name}</option>)}</select></label><label className="backend-record-search">Search<input value={recordSearch} onChange={(event) => { setRecordSearch(event.currentTarget.value); setRecords((current) => ({ ...current, page: 1 })); }} placeholder="Search text and email fields" /></label><label>Filter by<select value={filterField} onChange={(event) => { setFilterField(event.currentTarget.value); setRecords((current) => ({ ...current, page: 1 })); }}><option value="">No filter</option>{selectedEntity?.fields.map((field) => <option key={field.id} value={field.name}>{field.label}</option>)}</select></label><label>Value<input value={filterValue} onChange={(event) => { setFilterValue(event.currentTarget.value); setRecords((current) => ({ ...current, page: 1 })); }} placeholder="Filter value" disabled={!filterField} /></label><label>Sort by<select value={sortBy} onChange={(event) => setSortBy(event.currentTarget.value)}><option value="">Created date</option>{selectedEntity?.fields.map((field) => <option key={field.id} value={field.name}>{field.label}</option>)}</select></label><button type="button" className="backend-sort-order" onClick={() => setSortOrder((current) => current === "asc" ? "desc" : "asc")} title={`Current order: ${sortOrder}`}>{sortOrder === "asc" ? "↑ Asc" : "↓ Desc"}</button></div>
-        {selectedEntity ? <><div className="backend-table-scroll backend-record-table-scroll"><table className="backend-table backend-record-table"><thead><tr><th>{primaryKeyField?.label ?? "Record ID"}</th>{selectedEntity.fields.filter((field) => field.id !== primaryKeyField?.id).map((field) => <th key={field.id}>{field.label}</th>)}<th>Updated</th><th aria-label="Actions" /></tr></thead><tbody>{records.records.map((record) => <tr key={record.id}><td><code title={primaryKeyField ? String(record.data[primaryKeyField.name] ?? "") : record.id}>{primaryKeyField ? fieldValueLabel(primaryKeyField, record.data[primaryKeyField.name], record) : `${record.id.slice(0, 8)}…`}</code></td>{selectedEntity.fields.filter((field) => field.id !== primaryKeyField?.id).map((field) => <td key={field.id} title={fieldValueLabel(field, record.data[field.name], record)}>{fieldValueLabel(field, record.data[field.name], record)}</td>)}<td>{new Date(record.updatedAt).toLocaleDateString()}</td><td><div className="backend-row-actions"><button type="button" onClick={() => setRecordDialog(record)}>Edit</button><button type="button" className="is-danger" onClick={() => setDeletingRecord(record)}>Delete</button></div></td></tr>)}</tbody></table>{recordsLoading && <div className="backend-table-loading"><span className="workspace-spinner" /> Loading records…</div>}{!recordsLoading && records.records.length === 0 && <div className="backend-record-empty"><span>▤</span><strong>{recordSearch || filterField ? "No records match those filters" : "No records yet"}</strong><small>Create a record or adjust your filters.</small></div>}</div><div className="backend-pagination"><span>{records.total} total {records.total === 1 ? "record" : "records"}</span><div><button type="button" className="backend-button secondary" disabled={records.page <= 1 || recordsLoading} onClick={() => setRecords((current) => ({ ...current, page: current.page - 1 }))}>← Previous</button><span>Page {records.page} of {records.totalPages}</span><button type="button" className="backend-button secondary" disabled={records.page >= records.totalPages || recordsLoading} onClick={() => setRecords((current) => ({ ...current, page: current.page + 1 }))}>Next →</button></div></div></> : <div className="backend-empty-state"><span>▦</span><h3>Create an entity to manage records</h3><p>Records are generated from entity field definitions.</p><button type="button" className="backend-button primary" onClick={() => { setTab("entities"); openCreateEntity(); }}>＋ Create entity</button></div>}</section>}</BackendTabErrorBoundary>}
+        {selectedEntity ? <><div className="backend-table-scroll backend-record-table-scroll"><table className="backend-table backend-record-table"><thead><tr><th>{primaryKeyField?.label ?? "Record ID"}</th>{selectedEntity.fields.filter((field) => field.id !== primaryKeyField?.id).map((field) => <th key={field.id}>{field.label}</th>)}<th>Updated</th><th aria-label="Actions" /></tr></thead><tbody>{records.records.map((record) => <tr key={record.id}><td><code title={primaryKeyField ? String(record.data[primaryKeyField.name] ?? "") : record.id}>{primaryKeyField ? fieldValueLabel(primaryKeyField, record.data[primaryKeyField.name], record, valueHelpById) : `${record.id.slice(0, 8)}…`}</code></td>{selectedEntity.fields.filter((field) => field.id !== primaryKeyField?.id).map((field) => <td key={field.id} title={fieldValueLabel(field, record.data[field.name], record, valueHelpById)}>{fieldValueLabel(field, record.data[field.name], record, valueHelpById)}</td>)}<td>{new Date(record.updatedAt).toLocaleDateString()}</td><td><div className="backend-row-actions"><button type="button" onClick={() => setRecordDialog(record)}>Edit</button><button type="button" className="is-danger" onClick={() => setDeletingRecord(record)}>Delete</button></div></td></tr>)}</tbody></table>{recordsLoading && <div className="backend-table-loading"><span className="workspace-spinner" /> Loading records…</div>}{!recordsLoading && records.records.length === 0 && <div className="backend-record-empty"><span>▤</span><strong>{recordSearch || filterField ? "No records match those filters" : "No records yet"}</strong><small>Create a record or adjust your filters.</small></div>}</div><div className="backend-pagination"><span>{records.total} total {records.total === 1 ? "record" : "records"}</span><div><button type="button" className="backend-button secondary" disabled={records.page <= 1 || recordsLoading} onClick={() => setRecords((current) => ({ ...current, page: current.page - 1 }))}>← Previous</button><span>Page {records.page} of {records.totalPages}</span><button type="button" className="backend-button secondary" disabled={records.page >= records.totalPages || recordsLoading} onClick={() => setRecords((current) => ({ ...current, page: current.page + 1 }))}>Next →</button></div></div></> : <div className="backend-empty-state"><span>▦</span><h3>Create an entity to manage records</h3><p>Records are generated from entity field definitions.</p><button type="button" className="backend-button primary" onClick={() => { setTab("entities"); openCreateEntity(); }}>＋ Create entity</button></div>}</section>}</BackendTabErrorBoundary>}
     </div>
 
     {entityDialog && dialogShell(entityDialog.kind === "create" ? "Create entity" : "Rename entity", <form className="backend-form" onSubmit={(event) => void saveEntityName(event)}>
@@ -655,12 +739,12 @@ export function BackendStudio({ app }: { app: StudioApp }) {
       {entitySaving && <small>Saving entity…</small>}
       <div className="backend-dialog-actions"><button type="button" className="backend-button secondary" onClick={() => setEntityDialog(null)} disabled={entitySaving}>Cancel</button><button type="submit" className="backend-button primary" disabled={entitySaving || !entityNameDraft.trim() || entityDialog.kind === "create" && !primaryKeyNameDraft.trim()}>{entitySaving ? "Saving…" : entityDialog.kind === "create" ? "Create entity" : "Save name"}</button></div>
     </form>, () => setEntityDialog(null))}
-    {fieldDialog && <FieldDialog draft={fieldDialog} entities={entities} hasPrimaryKey={selectedEntity?.fields.some((field) => field.primaryKey === true && field.id !== fieldDialog.id) ?? false} onClose={() => setFieldDialog(null)} onSave={saveField} />}
+    {fieldDialog && <FieldDialog draft={fieldDialog} entities={entities} valueHelps={valueHelps} hasPrimaryKey={selectedEntity?.fields.some((field) => field.primaryKey === true && field.id !== fieldDialog.id) ?? false} onClose={() => setFieldDialog(null)} onSave={saveField} />}
     {relationshipDialog && <RelationshipDialog draft={relationshipDialog} entities={entities} onClose={() => setRelationshipDialog(null)} onSave={saveRelationship} />}
-    {recordDialog && selectedEntity && token && <RecordDialog appId={app.id} entity={selectedEntity} record={recordDialog === "new" ? undefined : recordDialog} entities={entities} endUsers={endUsers} token={token} onClose={() => setRecordDialog(null)} onSaved={() => void saveRecord()} />}
+    {recordDialog && selectedEntity && token && <RecordDialog appId={app.id} entity={selectedEntity} record={recordDialog === "new" ? undefined : recordDialog} entities={entities} valueHelps={valueHelps} endUsers={endUsers} token={token} onClose={() => setRecordDialog(null)} onSaved={() => void saveRecord()} />}
     {deletingEntity && dialogShell("Delete entity?", <><p>Delete <strong>{deletingEntity.name}</strong>, its fields, all {deletingEntity.recordCount} records, and relationships to it? This cannot be undone.</p><div className="backend-dialog-actions"><button type="button" className="backend-button secondary" onClick={() => setDeletingEntity(null)}>Cancel</button><button type="button" className="backend-button danger" onClick={() => void deleteEntity()}>Delete entity and data</button></div></>, () => setDeletingEntity(null), true)}
     {deletingRelationship && dialogShell("Delete relationship?", <><p>Remove the <strong>{deletingRelationship.name}</strong> relationship and its saved links?</p><div className="backend-dialog-actions"><button type="button" className="backend-button secondary" onClick={() => setDeletingRelationship(null)}>Cancel</button><button type="button" className="backend-button danger" onClick={() => void deleteRelationship()}>Delete relationship</button></div></>, () => setDeletingRelationship(null), true)}
     {deletingRecord && dialogShell("Delete record?", <><p>Delete record <code>{deletingRecord.id}</code> from {selectedEntity?.name}? This cannot be undone.</p><div className="backend-dialog-actions"><button type="button" className="backend-button secondary" onClick={() => setDeletingRecord(null)}>Cancel</button><button type="button" className="backend-button danger" onClick={() => void deleteRecord()}>Delete record</button></div></>, () => setDeletingRecord(null), true)}
-    <footer className="backend-footer"><span>KRITIX BACKEND</span><span>{entities.length} entities · {relationships.length} relationships</span></footer>
+    <footer className="backend-footer"><span>KRITIX BACKEND</span><span>{entities.length} entities · {relationships.length} relationships · {valueHelps.length} value helps</span></footer>
   </main>;
 }

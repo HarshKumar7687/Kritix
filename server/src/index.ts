@@ -11,6 +11,9 @@ async function start(): Promise<void> {
     const listeningServer = app.listen(env.PORT, "0.0.0.0", () => resolve(listeningServer));
     listeningServer.once("error", reject);
   });
+  const serverRequestTimeoutMs = Math.max(300_000, env.OLLAMA_TIMEOUT_MS + 60_000);
+  server.requestTimeout = serverRequestTimeoutMs;
+  server.headersTimeout = Math.max(server.headersTimeout, serverRequestTimeoutMs);
 
   console.info(`Kritix API listening on port ${env.PORT} in ${env.NODE_ENV} mode.`);
 

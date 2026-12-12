@@ -320,17 +320,7 @@ export function normalizeGeneratedBlueprintData(input: GeneratedBlueprintData, s
 
   const entitiesByName = new Map(data.entities.map((entity) => [normalized(entity.name), entity]));
   const relationshipFields = new Map<string, Map<string, string>>();
-  for (const relationship of data.relationships) {
-    const source = entitiesByName.get(normalized(relationship.sourceEntity));
-    const target = entitiesByName.get(normalized(relationship.targetEntity));
-    if (source) relationship.sourceEntity = source.name;
-    if (target) relationship.targetEntity = target.name;
-    if (!source) {
-      clarifications.push(`Relationship "${relationship.name}" references undeclared source entity "${relationship.sourceEntity}".`);
-    }
-    if (!target) {
-      clarifications.push(`Relationship "${relationship.name}" references undeclared target entity "${relationship.targetEntity}".`);
-    }
+  const registerRelationshipKeys = (relationship: GeneratedBlueprintData["relationships"][number]): void => {
     const declaredRelationshipFields: Array<[string, string]> = [
       [relationship.sourceEntity, relationship.sourceFieldKey],
       [relationship.targetEntity, relationship.inverseFieldKey],
@@ -343,16 +333,143 @@ export function normalizeGeneratedBlueprintData(input: GeneratedBlueprintData, s
       keys.set(normalized(fieldKey), fieldKey);
       relationshipFields.set(entityKey, keys);
     }
+  };
+  for (const relationship of data.relationships) {
+    const source = entitiesByName.get(normalized(relationship.sourceEntity));
+    const target = entitiesByName.get(normalized(relationship.targetEntity));
+    if (source) relationship.sourceEntity = source.name;
+    if (target) relationship.targetEntity = target.name;
+    if (!source) {
+      clarifications.push(`Relationship "${relationship.name}" references undeclared source entity "${relationship.sourceEntity}".`);
+    }
+    if (!target) {
+      clarifications.push(`Relationship "${relationship.name}" references undeclared target entity "${relationship.targetEntity}".`);
+    }
+    registerRelationshipKeys(relationship);
   }
+
+  const singularOrPluralMatch = (key: string, candidateEntityName: string): boolean => {
+    const a = normalized(key).replace(/[_-]+/g, "");
+    const b = normalized(candidateEntityName).replace(/[^a-z0-9]/g, "");
+    return Boolean(a && b && (a === b || a === `${b}s` || a === `${b}es` || `${a}s` === b || `${a}es` === b));
+  };
+
+  const uniqueRelationKey = (entityName: string, baseKey: string): string => {
+    const entity = entitiesByName.get(normalized(entityName));
+    const taken = new Set<string>([
+      ...(entity?.fields.map((f) => normalized(f.key)) ?? []),
+      ...(relationshipFields.get(normalized(entityName))?.keys() ?? []),
+    ]);
+    let candidate = baseKey.replace(/[^A-Za-z0-9_]/g, "") || "items";
+    if (!/^[A-Za-z]/.test(candidate)) candidate = `rel_${candidate}`;
+    if (!taken.has(normalized(candidate))) return candidate;
+    let index = 2;
+    while (taken.has(normalized(`${candidate}${index}`))) index += 1;
+    return `${candidate}${index}`;
+  };
+
+  // Reconcile page dataBindings.relationshipKeys: map aliases, move ordinary fields back to fieldKeys,
+  // synthesize obvious missing links to declared target entities, or prune unbacked hallucinated keys.
+  for (const page of data.pages) {
+    for (const binding of page.dataBindings) {
+      const entity = entitiesByName.get(normalized(binding.entityName));
+      if (!entity) continue;
+      binding.entityName = entity.name;
+      const entityFieldsMap = new Map(entity.fields.map((f) => [normalized(f.key), f.key]));
+      const reconciledRelations: string[] = [];
+
+      for (const relKey of binding.relationshipKeys) {
+        const entityRelMap = relationshipFields.get(normalized(entity.name));
+        const exactRel = entityRelMap?.get(normalized(relKey));
+        if (exactRel) {
+          reconciledRelations.push(exactRel);
+          continue;
+        }
+        const plainField = entityFieldsMap.get(normalized(relKey));
+        if (plainField) {
+          if (!binding.fieldKeys.some((k) => normalized(k) === normalized(plainField))) {
+            binding.fieldKeys.push(plainField);
+          }
+          continue;
+        }
+        // Check if an existing relationship between `entity` and a matching other entity uses a different key.
+        const matchingExistingRel = data.relationships.find((rel) => {
+          const otherEntity = normalized(rel.sourceEntity) === normalized(entity.name)
+            ? rel.targetEntity
+            : normalized(rel.targetEntity) === normalized(entity.name)
+              ? rel.sourceEntity
+              : undefined;
+          return otherEntity !== undefined && singularOrPluralMatch(relKey, otherEntity);
+        });
+        if (matchingExistingRel) {
+          const resolvedKey = normalized(matchingExistingRel.sourceEntity) === normalized(entity.name)
+            ? matchingExistingRel.sourceFieldKey
+            : matchingExistingRel.inverseFieldKey;
+          reconciledRelations.push(resolvedKey);
+          continue;
+        }
+        // Check if relKey names another declared entity (e.g. Product binding -> "collection" -> Collection).
+        const targetEntity = data.entities.find((candidate) =>
+          normalized(candidate.name) !== normalized(entity.name) && singularOrPluralMatch(relKey, candidate.name),
+        );
+        if (targetEntity) {
+          const cleanKey = /^[A-Za-z][A-Za-z0-9_]*$/.test(relKey.trim()) ? relKey.trim() : targetEntity.name.toLowerCase();
+          const inverseBase = `${entity.name.replace(/[^A-Za-z0-9]/g, "")}s`;
+          const inverseLower = `${inverseBase[0]?.toLowerCase() ?? "r"}${inverseBase.slice(1)}`;
+          const newRel = {
+            name: `${targetEntity.name} ${entity.name}s`,
+            sourceEntity: targetEntity.name,
+            targetEntity: entity.name,
+            type: "one-to-many" as const,
+            sourceFieldKey: uniqueRelationKey(targetEntity.name, inverseLower),
+            inverseFieldKey: uniqueRelationKey(entity.name, cleanKey),
+            meaning: `Associates each ${entity.name} with its ${targetEntity.name}.`,
+          };
+          data.relationships.push(newRel);
+          registerRelationshipKeys(newRel);
+          reconciledRelations.push(newRel.inverseFieldKey);
+          const note = `Added declared relationship "${newRel.name}" for ${entity.name}.${newRel.inverseFieldKey} referencing ${targetEntity.name}.`;
+          if (!assumptions.includes(note)) assumptions.push(note);
+          continue;
+        }
+        const pruned = `Removed unbacked relationship reference "${entity.name}.${relKey}" from page "${page.name}".`;
+        if (!assumptions.includes(pruned)) assumptions.push(pruned);
+      }
+      binding.relationshipKeys = [...new Set(reconciledRelations)];
+    }
+  }
+
+  // Promote any plain non-key entity fields that duplicate declared relationship keys
+  // so small models don't fail validation when listing the same relation in both sections.
+  for (const entity of data.entities) {
+    const relationKeys = relationshipFields.get(normalized(entity.name));
+    if (!relationKeys || relationKeys.size === 0) continue;
+    const retainedFields = entity.fields.filter((field) => {
+      if (field.primaryKey || field.autoNumber.enabled) return true;
+      if (!relationKeys.has(normalized(field.key))) return true;
+      const note = `Promoted ${entity.name}.${field.key} from plain field to its declared relationship.`;
+      if (!assumptions.includes(note)) assumptions.push(note);
+      return false;
+    });
+    if (retainedFields.length > 0) entity.fields = retainedFields;
+  }
+
+  const stripRelationshipKeys = (entityName: string, keys: string[]): string[] => {
+    const relationKeys = relationshipFields.get(normalized(entityName));
+    if (!relationKeys || relationKeys.size === 0) return keys;
+    return keys.filter((key) => !relationKeys.has(normalized(key)));
+  };
 
   const missingFieldKeys = new Map<string, Set<string>>();
   const reconcileEntityFields = (entityName: string, fieldKeys: string[], form = false): void => {
     const entity = entitiesByName.get(normalized(entityName));
     if (!entity) return;
+    const relationKeys = relationshipFields.get(normalized(entity.name));
     const fields = new Map(entity.fields.map((field) => [normalized(field.key), field.key]));
     for (let index = 0; index < fieldKeys.length; index += 1) {
       const key = fieldKeys[index];
       if (!key) continue;
+      if (relationKeys?.has(normalized(key))) continue;
       const exact = fields.get(normalized(key));
       if (exact) {
         fieldKeys[index] = exact;
@@ -370,21 +487,51 @@ export function normalizeGeneratedBlueprintData(input: GeneratedBlueprintData, s
   for (const page of data.pages) {
     page.components = [...new Set(page.components)];
     if (!page.components.includes("Heading")) page.components.unshift("Heading");
+    if (page.forms.length > 0 && !page.components.includes("Form")) page.components.push("Form");
+    if (page.deleteActions.length > 0 && !page.components.includes("Button")) page.components.push("Button");
     if (page.components.length === 1) page.components.push("Text");
     for (const binding of page.dataBindings) {
       const entity = entitiesByName.get(normalized(binding.entityName));
       if (entity) binding.entityName = entity.name;
-      reconcileEntityFields(binding.entityName, binding.fieldKeys);
       const relationKeys = relationshipFields.get(normalized(binding.entityName));
-      if (relationKeys) {
-        binding.relationshipKeys = binding.relationshipKeys.map((key) => relationKeys.get(normalized(key)) ?? key);
+      if (relationKeys && relationKeys.size > 0) {
+        const movedToRelations: string[] = [];
+        binding.fieldKeys = binding.fieldKeys.filter((key) => {
+          const matchedRelation = relationKeys.get(normalized(key));
+          if (matchedRelation) {
+            movedToRelations.push(matchedRelation);
+            return false;
+          }
+          return true;
+        });
+        binding.relationshipKeys = [...new Set([
+          ...binding.relationshipKeys.map((key) => relationKeys.get(normalized(key)) ?? key),
+          ...movedToRelations,
+        ])];
+      }
+      reconcileEntityFields(binding.entityName, binding.fieldKeys);
+      if (binding.fieldKeys.length === 0 && binding.relationshipKeys.length === 0 && entity) {
+        const fallbackKeys = entity.fields.filter((f) => !f.primaryKey).slice(0, 2).map((f) => f.key);
+        if (fallbackKeys.length > 0) binding.fieldKeys = fallbackKeys;
       }
     }
+    page.dataBindings = page.dataBindings.filter((binding) => binding.fieldKeys.length > 0 || binding.relationshipKeys.length > 0);
     for (const form of page.forms) {
       const entity = entitiesByName.get(normalized(form.entityName));
       if (entity) form.entityName = entity.name;
+      form.fieldKeys = stripRelationshipKeys(form.entityName, form.fieldKeys);
+      if (entity) {
+        form.fieldKeys = form.fieldKeys.filter((key) => {
+          const matched = entity.fields.find((candidate) => normalized(candidate.key) === normalized(key));
+          return !(matched?.primaryKey || matched?.autoNumber.enabled);
+        });
+        if (form.fieldKeys.length === 0) {
+          form.fieldKeys = entity.fields.filter((candidate) => !candidate.primaryKey && !candidate.autoNumber.enabled).map((candidate) => candidate.key);
+        }
+      }
       reconcileEntityFields(form.entityName, form.fieldKeys, true);
     }
+    page.forms = page.forms.filter((form) => form.fieldKeys.length > 0);
     for (const action of page.deleteActions) {
       const entity = entitiesByName.get(normalized(action.entityName));
       if (entity) action.entityName = entity.name;
@@ -393,6 +540,9 @@ export function normalizeGeneratedBlueprintData(input: GeneratedBlueprintData, s
   for (const definition of data.searchDefinitions) {
     const entity = entitiesByName.get(normalized(definition.entityName));
     if (entity) definition.entityName = entity.name;
+    definition.searchFieldKeys = stripRelationshipKeys(definition.entityName, definition.searchFieldKeys);
+    definition.filterFieldKeys = stripRelationshipKeys(definition.entityName, definition.filterFieldKeys);
+    definition.sortFieldKeys = stripRelationshipKeys(definition.entityName, definition.sortFieldKeys);
     reconcileEntityFields(definition.entityName, definition.searchFieldKeys);
     reconcileEntityFields(definition.entityName, definition.filterFieldKeys);
     reconcileEntityFields(definition.entityName, definition.sortFieldKeys);
@@ -400,6 +550,8 @@ export function normalizeGeneratedBlueprintData(input: GeneratedBlueprintData, s
   for (const report of data.reports) {
     const entity = entitiesByName.get(normalized(report.entityName));
     if (entity) report.entityName = entity.name;
+    report.fieldKeys = stripRelationshipKeys(report.entityName, report.fieldKeys);
+    report.groupByFieldKeys = stripRelationshipKeys(report.entityName, report.groupByFieldKeys);
     reconcileEntityFields(report.entityName, report.fieldKeys);
     reconcileEntityFields(report.entityName, report.groupByFieldKeys);
   }
@@ -640,6 +792,10 @@ function text(value: string): string {
   return value.replace(/\s+/g, " ").trim().replace(/\|/g, "\\|");
 }
 
+function plainDetailText(value: string): string {
+  return text(value).replace(/`/g, "");
+}
+
 function bulletList(values: string[], emptyMessage = "None specified."): string {
   return values.length > 0 ? values.map((value) => `- ${text(value)}`).join("\n") : `- ${emptyMessage}`;
 }
@@ -679,11 +835,11 @@ export function formatGeneratedBlueprint(data: GeneratedBlueprintData): string {
   const pageDetailsRows = data.pages.map((page) => {
     const details = [
       ...page.components.map(inline),
-      `Shows ${text(page.visibleContent)}`,
+      `Shows ${plainDetailText(page.visibleContent)}`,
       ...page.dataBindings.flatMap((binding) => dataReferences(binding.entityName, binding.fieldKeys, binding.relationshipKeys).map((reference) => `Data: ${reference}`)),
-      ...page.forms.map((form) => `${form.action} ${text(form.entityName)} form with ${form.fieldKeys.map((key) => inline(`${form.entityName}.${key}`)).join(", ")}; submit "${text(form.submitLabel)}"`),
-      ...page.deleteActions.map((action) => `Delete ${text(action.entityName)} after confirmation: ${text(action.confirmation)}`),
-      ...page.interactions.map(text),
+      ...page.forms.map((form) => `${form.action} ${text(form.entityName)} form with ${form.fieldKeys.map((key) => inline(`${form.entityName}.${key}`)).join(", ")}; submit "${plainDetailText(form.submitLabel)}"`),
+      ...page.deleteActions.map((action) => `Delete ${text(action.entityName)} after confirmation: ${plainDetailText(action.confirmation)}`),
+      ...page.interactions.map(plainDetailText),
     ].join("; ");
     return `| ${text(page.name)} | ${inline(page.slug)} | ${(pageAccess.get(page.slug) ?? []).map(text).join(", ")} | ${details} |`;
   });

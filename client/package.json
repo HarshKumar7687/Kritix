@@ -7,7 +7,7 @@
     "dev": "vite --host 0.0.0.0",
     "build": "tsc -p tsconfig.json && vite build",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "tsx --test test/LivePageNavigation.test.mjs test/ImageLightbox.test.mjs test/BlueprintFileSelection.test.mjs test/WorkflowStudio.test.mjs",
+    "test": "tsx --test test/LivePageNavigation.test.mjs test/ImageLightbox.test.mjs test/BlueprintFileSelection.test.mjs test/WorkflowStudio.test.mjs test/ValueHelpStudio.test.mjs",
     "preview": "vite preview --host 0.0.0.0"
   },
   "dependencies": {

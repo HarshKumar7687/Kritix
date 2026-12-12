@@ -1,11 +1,12 @@
-import { createElement, Fragment, useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
+import { createContext, createElement, Fragment, useContext, useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { useDroppable } from "@dnd-kit/core";
 import { motion, useReducedMotion, type MotionProps, type Variants } from "framer-motion";
 import type { AppAst, ComponentNode, EntityAttachmentValue, JsonObject, JsonValue } from "@kritix/shared";
 import { canContainChildren } from "../studio/astOperations.js";
-import { useRuntimeBinding, type RuntimeBindingState, type RuntimeEntityFieldInfo, type RuntimeRecordEntry } from "./useRuntimeBinding.js";
+import { parseRuntimeEntityFieldInfo, useRuntimeBinding, type RuntimeBindingState, type RuntimeEntityFieldInfo, type RuntimeRecordEntry } from "./useRuntimeBinding.js";
 import { closeImageLightboxOnBackdropClick, openImageLightboxFromClick } from "./imageLightboxInteraction.js";
+import { extractImageInitials, recordDisplayLabel } from "./imageFallback.js";
 import { RuntimeDataProvider, useRuntimeDataRefresh, useRuntimeDataToken, useRuntimeNotifications } from "./RuntimeDataContext.js";
 import { bindComponentValue, componentRegistry } from "./componentRegistry.js";
 import { collectFormValues, submitRuntimeAction } from "./runtimeAction.js";
@@ -124,12 +125,18 @@ function textValue(value: JsonValue | undefined): string {
   return JSON.stringify(value);
 }
 
-function displayValue(value: JsonValue | undefined, preferredKeys: string[] = ["label", "title", "name", "text", "value"]): string {
+function displayValue(value: JsonValue | undefined, preferredKeys: string[] = ["label", "title", "name", "full_name", "team_name", "ability_name", "text", "value"]): string {
   if (isJsonObject(value)) {
     for (const key of preferredKeys) {
       const candidate = value[key];
       if (candidate !== undefined && candidate !== null && typeof candidate !== "object") return textValue(candidate);
     }
+    const fallbackKey = Object.keys(value).find((key) => {
+      if (key === "recordId" || key.endsWith("_id")) return false;
+      const candidate = value[key];
+      return typeof candidate === "string" && candidate.trim().length > 0 && !candidate.startsWith("/api/");
+    });
+    if (fallbackKey) return textValue(value[fallbackKey]);
   }
   return textValue(value);
 }
@@ -143,14 +150,17 @@ function tableHeaderLabel(header: string): string {
     .replace(/\b[a-z]/g, (letter) => letter.toUpperCase());
 }
 
-function tableCellValue(value: JsonValue | undefined): string {
+const RuntimeFormFieldsContext = createContext<ReadonlyMap<string, RuntimeEntityFieldInfo> | null>(null);
+
+function tableCellValue(value: JsonValue | undefined, preferredKeys?: string[]): string {
+  if (typeof value === "boolean") return value ? "Yes" : "No";
   if (Array.isArray(value)) {
     return value
-      .map((item) => isJsonObject(item) ? displayValue(item) : textValue(item))
+      .map((item) => isJsonObject(item) ? displayValue(item, preferredKeys) : textValue(item))
       .filter(Boolean)
       .join(", ");
   }
-  return isJsonObject(value) ? displayValue(value) : textValue(value);
+  return isJsonObject(value) ? displayValue(value, preferredKeys) : textValue(value);
 }
 
 function tableCellImage(value: JsonValue | undefined): { src: string; alt: string } | undefined {
@@ -168,29 +178,53 @@ function tableCellImage(value: JsonValue | undefined): { src: string; alt: strin
   return isImage ? { src: href, alt: name } : undefined;
 }
 
-function tableCellContent(value: JsonValue | undefined): ReactNode {
+function tableCellContent(value: JsonValue | undefined, field?: RuntimeEntityFieldInfo, recordData?: JsonObject): ReactNode {
+  const fallbackInitials = extractImageInitials("", recordData);
+  const fallbackLabel = recordDisplayLabel("", recordData);
   if (Array.isArray(value)) {
     const images = value.map(tableCellImage).filter((image): image is { src: string; alt: string } => Boolean(image));
-    if (images.length > 0) return <span className="ast-table-images">{images.map((image, index) => <ImageView key={`${image.src}-${index}`} src={image.src} alt={image.alt} style={{}} editable={false} imageClassName="ast-table-image" isolateInteractions />)}</span>;
+    if (images.length > 0) return <span className="ast-table-images">{images.map((image, index) => <ImageView key={`${image.src}-${index}`} src={image.src} alt={image.alt} fallbackInitials={extractImageInitials(image.alt, recordData)} style={{}} editable={false} imageClassName="ast-table-image" isolateInteractions />)}</span>;
   }
   const image = tableCellImage(value);
-  return image ? <ImageView src={image.src} alt={image.alt} style={{}} editable={false} imageClassName="ast-table-image" isolateInteractions /> : tableCellValue(value);
+  if (image) return <ImageView src={image.src} alt={image.alt} fallbackInitials={extractImageInitials(image.alt, recordData)} style={{}} editable={false} imageClassName="ast-table-image" isolateInteractions />;
+  if (field?.type === "File/Image") {
+    return (
+      <span
+        className="ast-table-image-fallback"
+        role="img"
+        aria-label={fallbackLabel ? `${fallbackLabel} image placeholder` : "Image placeholder"}
+        title={fallbackLabel || undefined}
+      >
+        <span>{fallbackInitials}</span>
+      </span>
+    );
+  }
+  if (field?.valueHelp?.type === "vhConfig" && (typeof value === "string" || typeof value === "number")) {
+    const match = field.valueHelp.options.find((opt) => opt.value === String(value));
+    if (match) return match.label;
+  }
+  const preferredKeys = field?.valueHelp?.type === "vhQuery" && field.valueHelp.displayField
+    ? [field.valueHelp.displayField, ...(field.valueHelp.secondaryField ? [field.valueHelp.secondaryField] : []), "label", "title", "name", "full_name", "team_name", "ability_name", "text", "value"]
+    : undefined;
+  return tableCellValue(value, preferredKeys);
 }
 
-function runtimeRecordFieldValue(value: JsonValue | undefined): ReactNode {
+function runtimeRecordFieldValue(value: JsonValue | undefined, field?: RuntimeEntityFieldInfo, recordData?: JsonObject): ReactNode {
+  if (field?.type === "File/Image") return tableCellContent(value, field, recordData);
   if (isJsonObject(value) && typeof value.latitude === "number" && typeof value.longitude === "number") {
     const query = `${value.latitude},${value.longitude}`;
     const address = typeof value.address === "string" && value.address.trim() ? value.address : query;
     return <a href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(query)}`} target="_blank" rel="noopener noreferrer">{address}</a>;
   }
-  if (isJsonObject(value) && typeof value.url === "string") return tableCellContent(value);
+  if (isJsonObject(value) && typeof value.url === "string") return tableCellContent(value, field, recordData);
   if (Array.isArray(value)) {
-    const attachmentContent = tableCellContent(value);
+    const attachmentContent = tableCellContent(value, field, recordData);
     return attachmentContent || (value.length ? tableCellValue(value) : "—");
   }
   if (value === null || value === undefined || value === "") return "—";
+  if (typeof value === "boolean") return value ? "Yes" : "No";
   if (isJsonObject(value)) return <pre className="runtime-record-json">{JSON.stringify(value, null, 2)}</pre>;
-  return tableCellContent(value);
+  return tableCellContent(value, field, recordData);
 }
 
 function runtimeFieldRelationIds(value: JsonValue | undefined): string {
@@ -263,7 +297,7 @@ function RuntimeBoundTable({
   const columns = (visibleFields ?? readableFields.map((field) => field.name))
     .filter((name, index, all) => all.indexOf(name) === index && fieldMap.get(name)?.readable);
   const pkVisible = Boolean(primaryKeyField && columns.includes(primaryKeyField));
-  const showActionsColumn = !pkVisible || canEditRecords || canDelete;
+  const showActionsColumn = !pkVisible;
   const detailFields = readableFields.length > 0
     ? readableFields
     : Object.keys(records[0]?.data ?? {}).filter((key) => key !== "recordId").map((name) => ({ name, label: tableHeaderLabel(name) } as RuntimeEntityFieldInfo));
@@ -389,11 +423,12 @@ function RuntimeBoundTable({
           if (field.type === "Array" && !Array.isArray(parsed)) throw new Error(`${field.label} must be a JSON array.`);
           data[field.name] = parsed as JsonValue;
         } else if (field.type === "Relation") {
-          if (!value) {
+          const allValues = formData.getAll(field.name).map((item) => String(item).trim()).filter(Boolean);
+          const ids = allValues.flatMap((entry) => entry.split(",").map((item) => item.trim()).filter(Boolean));
+          if (ids.length === 0) {
             if (targetRecord) data[field.name] = field.relationMany ? [] : "";
             continue;
           }
-          const ids = value.split(",").map((item) => item.trim()).filter(Boolean);
           data[field.name] = field.relationMany ? ids : ids[0] ?? "";
         } else {
           if (!value && !targetRecord && !field.required) continue;
@@ -480,7 +515,7 @@ function RuntimeBoundTable({
       const defaultUrl = uploaded?.url ?? runtimeFieldImageUrl(rawValue);
       return <div className="runtime-record-field runtime-record-upload-field" key={field.id}>
         <span>{field.label}{field.required ? " *" : ""}</span>
-        <input {...common} type="url" key={`${record?.id ?? "new"}-${field.name}-${uploaded?.id ?? "init"}`} defaultValue={defaultUrl} placeholder="Image URL or /api/assets/..." />
+        <input {...common} type="text" key={`${record?.id ?? "new"}-${field.name}-${uploaded?.id ?? "init"}`} defaultValue={defaultUrl} placeholder="Image URL or /api/assets/..." />
         <label className="runtime-record-upload-btn">
           {uploadingField === field.name ? "Uploading image…" : uploaded ? `Uploaded: ${uploaded.name}` : "＋ Upload image"}
           <input type="file" accept="image/jpeg,image/png,image/webp,image/gif,image/avif" disabled={uploadingField !== null} onChange={(event) => { const file = event.currentTarget.files?.[0]; event.currentTarget.value = ""; if (file) void uploadImageForField(field, file); }} />
@@ -492,7 +527,39 @@ function RuntimeBoundTable({
       return <label className="runtime-record-field" key={field.id}><span>{field.label}{field.required ? " *" : ""}</span><textarea {...common} rows={3} defaultValue={defaultJson} placeholder={field.type === "Object" ? "{}" : "[]"} /></label>;
     }
     if (field.type === "Relation") {
+      if (field.valueHelp?.type === "vhQuery") {
+        const isMany = field.relationMany === true;
+        const selectedIds = runtimeFieldRelationIds(rawValue).split(",").map((item) => item.trim()).filter(Boolean);
+        return (
+          <label className="runtime-record-field" key={field.id}>
+            <span>{field.label}{field.required ? " *" : ""}</span>
+            <select
+              {...common}
+              multiple={isMany}
+              defaultValue={isMany ? selectedIds : (selectedIds[0] ?? "")}
+            >
+              {!isMany && <option value="">Choose {field.label}</option>}
+              {field.valueHelp.options.map((opt) => (
+                <option key={opt.value} value={opt.value}>{opt.label}</option>
+              ))}
+            </select>
+          </label>
+        );
+      }
       return <label className="runtime-record-field" key={field.id}><span>{field.label}{field.required ? " *" : ""}</span><input {...common} type="text" defaultValue={runtimeFieldRelationIds(rawValue)} placeholder={field.relationMany ? "Record IDs, comma separated" : "Related record ID"} /></label>;
+    }
+    if (field.valueHelp?.type === "vhConfig") {
+      return (
+        <label className="runtime-record-field" key={field.id}>
+          <span>{field.label}{field.required ? " *" : ""}</span>
+          <select {...common} defaultValue={textValue(rawValue)}>
+            <option value="">Choose {field.label}</option>
+            {field.valueHelp.options.map((opt) => (
+              <option key={opt.value} value={opt.value}>{opt.label}</option>
+            ))}
+          </select>
+        </label>
+      );
     }
     const inputType = field.type === "Email" ? "email" : field.type === "Number" ? "number" : field.type === "Date" ? "date" : "text";
     const defaultValue = field.type === "Date"
@@ -512,15 +579,14 @@ function RuntimeBoundTable({
       )}
       <table className="ast-table"><caption>{title}</caption><thead><tr>{columns.map((name) => <th key={`${nodeId}-head-${name}`} scope="col">{fieldMap.get(name)?.label ?? tableHeaderLabel(name)}</th>)}{showActionsColumn && <th scope="col">Actions</th>}</tr></thead>
         <tbody>{records.map((record) => <tr key={record.id}>{columns.map((name) => {
+          const field = fieldMap.get(name);
           const value = record.data[name];
           const isPrimaryKey = name === primaryKeyField;
           return <td key={`${record.id}-${name}`}>{isPrimaryKey
             ? <button type="button" className="runtime-record-link" onClick={() => setSelectedRecord(record)}>{tableCellValue(value) || "View record"}</button>
-            : tableCellContent(value)}</td>;
+            : tableCellContent(value, field, record.data)}</td>;
         })}{showActionsColumn && <td className="runtime-table-row-actions">
-          {!pkVisible && <button type="button" className="runtime-record-link" onClick={() => setSelectedRecord(record)}>View</button>}
-          {canEditRecords && <button type="button" className="runtime-record-action-btn" onClick={() => openEdit(record)}>Edit</button>}
-          {canDelete && <button type="button" className="runtime-record-action-btn is-danger" onClick={() => { setError(""); setDeletingRecord(record); }}>Delete</button>}
+          <button type="button" className="runtime-record-link" onClick={() => setSelectedRecord(record)}>View</button>
         </td>}</tr>)}
           {records.length === 0 && <tr><td className="runtime-table-empty" colSpan={Math.max(1, columns.length + (showActionsColumn ? 1 : 0))}>No records match this query yet.</td></tr>}
         </tbody>
@@ -530,7 +596,7 @@ function RuntimeBoundTable({
       <section className="runtime-record-dialog" role="dialog" aria-modal="true" aria-label="Record details">
         <button type="button" className="runtime-record-close" aria-label="Close record details" onClick={() => setSelectedRecord(null)}>×</button>
         <p className="runtime-record-kicker">{title || "Record details"}</p><h2>{primaryKeyField ? tableCellValue(selectedRecord.data[primaryKeyField]) || "Record details" : "Record details"}</h2>
-        <dl>{detailFields.map((field) => <div key={field.name}><dt>{field.label}</dt><dd>{runtimeRecordFieldValue(selectedRecord.data[field.name])}</dd></div>)}</dl>
+        <dl>{detailFields.map((field) => <div key={field.name}><dt>{field.label}</dt><dd>{runtimeRecordFieldValue(selectedRecord.data[field.name], field, selectedRecord.data)}</dd></div>)}</dl>
         <div className="runtime-record-actions">
           {canDelete && <button type="button" className="runtime-record-danger" onClick={() => { setError(""); setDeletingRecord(selectedRecord); }}>Delete</button>}
           {canEditRecords && <button type="button" onClick={() => openEdit(selectedRecord)}>Edit</button>}
@@ -711,6 +777,19 @@ function safeHref(value: string): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+function resolveImageHref(raw: string): string | undefined {
+  let candidate = raw;
+  if (candidate.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(candidate) as unknown;
+      if (isObject(parsed) && typeof parsed.url === "string") candidate = parsed.url;
+    } catch {
+      // Keep literal value if not JSON.
+    }
+  }
+  return safeHref(candidate);
 }
 
 function safeId(value: string): string | undefined {
@@ -1076,9 +1155,40 @@ function BoundForm({
   dataContext?: JsonObject | undefined;
 }) {
   const [status, setStatus] = useState<{ kind: "idle" | "loading" | "success" | "error"; message: string }>({ kind: "idle", message: "" });
+  const [fieldMap, setFieldMap] = useState<ReadonlyMap<string, RuntimeEntityFieldInfo> | null>(null);
   const runtimeToken = useRuntimeDataToken();
-  const { refresh } = useRuntimeDataRefresh();
+  const { revision, refresh } = useRuntimeDataRefresh();
   const { ingestActionNotifications } = useRuntimeNotifications();
+
+  useEffect(() => {
+    const entityName = node.dataAction?.entityName;
+    if (!interactive || !appSlug || !entityName) {
+      setFieldMap(null);
+      return;
+    }
+    const controller = new AbortController();
+    const headers = new Headers();
+    if (runtimeToken) headers.set("Authorization", `Bearer ${runtimeToken}`);
+    void fetch(`/api/runtime/${encodeURIComponent(appSlug)}/entities/${encodeURIComponent(entityName)}/fields`, {
+      headers,
+      signal: controller.signal,
+    })
+      .then(async (response) => {
+        if (!response.ok) return;
+        const payload: unknown = await response.json().catch(() => undefined);
+        if (!isObject(payload) || !isObject(payload.data) || !Array.isArray(payload.data.fields)) return;
+        const parsed = payload.data.fields
+          .map(parseRuntimeEntityFieldInfo)
+          .filter((field): field is RuntimeEntityFieldInfo => field !== null);
+        if (!controller.signal.aborted) {
+          setFieldMap(new Map(parsed.map((field) => [field.name, field])));
+        }
+      })
+      .catch(() => {
+        // Forms fall back gracefully to standard inputs when metadata isn't available.
+      });
+    return () => controller.abort();
+  }, [appSlug, interactive, node.dataAction?.entityName, revision, runtimeToken]);
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>): Promise<void> => {
     event.preventDefault();
@@ -1135,10 +1245,12 @@ function BoundForm({
   };
 
   return (
-    <form id={safeId(getString(props, "id"))} className="ast-form" style={style} onSubmit={handleSubmit} aria-busy={status.kind === "loading"}>
-      {children}
-      {status.kind !== "idle" && <p className={`ast-form-status is-${status.kind}`} role="status" aria-live="polite">{status.message}</p>}
-    </form>
+    <RuntimeFormFieldsContext.Provider value={fieldMap}>
+      <form id={safeId(getString(props, "id"))} className="ast-form" style={style} onSubmit={handleSubmit} aria-busy={status.kind === "loading"}>
+        {children}
+        {status.kind !== "idle" && <p className={`ast-form-status is-${status.kind}`} role="status" aria-live="polite">{status.message}</p>}
+      </form>
+    </RuntimeFormFieldsContext.Provider>
   );
 }
 
@@ -1296,17 +1408,57 @@ function EditableNodeWrapper({
   );
 }
 
-function ImageView({ id, nodeId, src, alt, style, editable, imageClassName = "ast-image", isolateInteractions = false }: {
+function hasTemplateToken(value: JsonValue | undefined): boolean {
+  return typeof value === "string" && /\{\{[^}]+\}\}/.test(value);
+}
+
+function ImageInitialsFallback({
+  id,
+  nodeId,
+  initials,
+  label,
+  className = "ast-image-fallback",
+  style,
+}: {
+  id?: string | undefined;
+  nodeId?: string | undefined;
+  initials: string;
+  label?: string | undefined;
+  className?: string | undefined;
+  style?: CSSProperties | undefined;
+}) {
+  return (
+    <div
+      id={id}
+      className={className}
+      role="img"
+      aria-label={label ? `${label} (no image uploaded)` : "Image placeholder"}
+      title={label || undefined}
+      data-ast-node={nodeId}
+      style={style}
+    >
+      <span>{initials}</span>
+    </div>
+  );
+}
+
+function ImageView({ id, nodeId, src, alt, fallbackInitials, style, editable, imageClassName = "ast-image", isolateInteractions = false }: {
   id?: string | undefined;
   nodeId?: string | undefined;
   src: string;
   alt: string;
+  fallbackInitials?: string | undefined;
   style: CSSProperties;
   editable: boolean;
   imageClassName?: string | undefined;
   isolateInteractions?: boolean | undefined;
 }) {
   const [isOpen, setIsOpen] = useState(false);
+  const [loadFailed, setLoadFailed] = useState(false);
+
+  useEffect(() => {
+    setLoadFailed(false);
+  }, [src]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -1316,6 +1468,23 @@ function ImageView({ id, nodeId, src, alt, style, editable, imageClassName = "as
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [isOpen]);
+
+  if (loadFailed) {
+    return (
+      <ImageInitialsFallback
+        id={id}
+        nodeId={nodeId}
+        initials={fallbackInitials || extractImageInitials(alt)}
+        label={alt}
+        className={imageClassName === "ast-table-image"
+          ? "ast-table-image-fallback"
+          : imageClassName === "ast-product-image"
+            ? "ast-product-image-fallback"
+            : "ast-image-fallback"}
+        style={style}
+      />
+    );
+  }
 
   const close = (): void => setIsOpen(false);
   const openWithKeyboard = (event: KeyboardEvent<HTMLImageElement>): void => {
@@ -1335,6 +1504,7 @@ function ImageView({ id, nodeId, src, alt, style, editable, imageClassName = "as
         loading="lazy"
         data-ast-node={nodeId}
         style={style}
+        onError={() => setLoadFailed(true)}
         onClick={editable ? undefined : (event) => openImageLightboxFromClick(event, () => setIsOpen(true), isolateInteractions)}
         onKeyDown={editable ? undefined : openWithKeyboard}
         role={editable ? undefined : "button"}
@@ -1391,12 +1561,15 @@ function ASTNode({
       const boundValue = binding.mode === "collection"
         ? bindingField
           ? runtime.records.map((record) => lookupPath(record.data, bindingField) ?? null)
-          : canBindWholeRecords ? runtime.records.map((record) => record.data) : undefined
+          : node.type === "Stat"
+            ? (runtime.total ?? runtime.records.length)
+            : canBindWholeRecords ? runtime.records.map((record) => record.data) : undefined
         : bindingField ? lookupPath(sourceData, bindingField) : binding.targetProp ? sourceData : undefined;
       if (boundValue !== undefined && boundValue !== null) props = bindComponentValue(node.type, node, props, boundValue);
     }
   }
 
+  const formFields = useContext(RuntimeFormFieldsContext);
   const runtimeToken = useRuntimeDataToken();
   const { refresh } = useRuntimeDataRefresh();
   const { ingestActionNotifications } = useRuntimeNotifications();
@@ -1464,7 +1637,7 @@ function ASTNode({
     }
     case "Avatar": {
       const name = getString(props, "name", "User");
-      const src = safeHref(getString(props, "src"));
+      const src = resolveImageHref(getString(props, "src"));
       const size = Math.max(24, Math.min(160, Math.floor(getNumber(props, "size", 48))));
       const initials = name.split(/\s+/).filter(Boolean).slice(0, 2).map((part) => part[0]?.toUpperCase()).join("");
       element = <span id={id} className="ast-avatar" role="img" aria-label={name} data-ast-node={node.id} style={{ width: size, height: size, ...style }}>{src ? <img src={src} alt="" loading="lazy" /> : initials}</span>;
@@ -1496,9 +1669,14 @@ function ASTNode({
       element = <form id={id} className="ast-search-field" role="search" method="get" onSubmit={editable ? (event) => event.preventDefault() : undefined} data-ast-node={node.id} style={style}><input type="search" name={getString(props, "name", "search")} placeholder={getString(props, "placeholder", "Search…")} aria-label={ariaLabel || "Search"} disabled={editable} /><button type="submit" disabled={editable}>{getString(props, "buttonText", "Search")}</button></form>;
       break;
     case "Select": {
-      const options = parseTextRows(getString(props, "optionsText")).map(([value, label]) => ({ value, label: label || value })).filter((option) => option.value);
+      const selectName = getString(props, "name");
+      const vhField = selectName ? formFields?.get(selectName)?.valueHelp : undefined;
+      const isMany = Boolean(selectName && formFields?.get(selectName)?.relationMany);
+      const options = vhField
+        ? vhField.options
+        : parseTextRows(getString(props, "optionsText")).map(([value, label]) => ({ value, label: label || value })).filter((option) => option.value);
       const label = getString(props, "label");
-      const control = <select id={id} name={getString(props, "name") || undefined} required={getBoolean(props, "required")} disabled={editable} aria-label={ariaLabel || label || undefined} data-ast-node={node.id} style={style}><option value="">{getString(props, "placeholder", "Choose an option")}</option>{options.map((option, index) => <option key={`${node.id}-option-${index}`} value={option.value}>{option.label}</option>)}</select>;
+      const control = <select id={id} name={selectName || undefined} multiple={isMany} required={getBoolean(props, "required")} disabled={editable} aria-label={ariaLabel || label || undefined} data-ast-node={node.id} style={style}>{!isMany && <option value="">{getString(props, "placeholder", "Choose an option")}</option>}{options.map((option, index) => <option key={`${node.id}-option-${index}`} value={option.value}>{option.label}</option>)}</select>;
       element = label ? <label className="ast-field">{label}{control}</label> : control;
       break;
     }
@@ -1586,9 +1764,11 @@ function ASTNode({
       break;
     }
     case "ProductCard": {
-      const imageUrl = safeHref(getString(props, "imageUrl"));
+      const imageUrl = resolveImageHref(getString(props, "imageUrl"));
+      const title = getString(props, "title", "Product");
+      const initials = extractImageInitials(title, sourceData);
       const href = safeHref(getString(props, "href", "#"));
-      element = <article id={id} className="ast-product-card" data-ast-node={node.id} style={style}>{imageUrl ? <img src={imageUrl} alt={getString(props, "title", "Product")} loading="lazy" /> : editable ? <div className="ast-product-image-placeholder">Add product image URL in settings</div> : null}<div><h3>{getString(props, "title", "Product")}</h3><strong>{getString(props, "price")}</strong><p>{getString(props, "description")}</p>{href && <a href={href} onClick={editable ? (event) => event.preventDefault() : undefined}>{getString(props, "buttonText", "View product")}</a>}</div>{children}</article>;
+      element = <article id={id} className="ast-product-card" data-ast-node={node.id} style={style}>{imageUrl ? <ImageView src={imageUrl} alt={title} fallbackInitials={initials} style={{}} editable={editable} imageClassName="ast-product-image" /> : editable && props.title === undefined && !node.dataBinding && !hasTemplateToken(node.props.imageUrl) ? <div className="ast-product-image-placeholder">Add product image URL in settings</div> : <ImageInitialsFallback initials={initials} label={title} className="ast-product-image-fallback" />}<div><h3>{title}</h3><strong>{getString(props, "price")}</strong><p>{getString(props, "description")}</p>{href && <a href={href} onClick={editable ? (event) => event.preventDefault() : undefined}>{getString(props, "buttonText", "View product")}</a>}</div>{children}</article>;
       break;
     }
     case "Announcement": {
@@ -1625,7 +1805,7 @@ function ASTNode({
       break;
     }
     case "Section":
-      element = <section id={id} aria-label={ariaLabel} data-ast-node={node.id} style={style}>{children}</section>;
+      element = <section id={id} className="ast-section" aria-label={ariaLabel} data-ast-node={node.id} style={style}>{children}</section>;
       break;
     case "Container":
       element = <div id={id} className="ast-container" aria-label={ariaLabel} data-ast-node={node.id} style={style}>{children}</div>;
@@ -1697,10 +1877,16 @@ function ASTNode({
       break;
     }
     case "Image": {
-      const src = safeHref(getString(props, "src"));
+      const src = resolveImageHref(getString(props, "src"));
+      const alt = getString(props, "alt");
+      const label = recordDisplayLabel(alt, sourceData);
+      const initials = extractImageInitials(alt, sourceData);
+      const isUnboundPlaceholder = editable && !node.dataBinding && !hasTemplateToken(node.props.src) && !alt.trim();
       element = src
-        ? <ImageView id={id} nodeId={node.id} src={src} alt={getString(props, "alt")} style={style} editable={editable} />
-        : editable ? <div id={id} className="ast-image-placeholder" data-ast-node={node.id} style={style}>Choose or upload an image in the Inspector</div> : null;
+        ? <ImageView id={id} nodeId={node.id} src={src} alt={alt} fallbackInitials={initials} style={style} editable={editable} />
+        : isUnboundPlaceholder
+          ? <div id={id} className="ast-image-placeholder" data-ast-node={node.id} style={style}>Choose or upload an image in the Inspector</div>
+          : <ImageInitialsFallback id={id} nodeId={node.id} initials={initials} label={label} style={style} />;
       break;
     }
     case "Carousel": {
@@ -1765,37 +1951,43 @@ function ASTNode({
     }
     case "Input": {
       const label = getString(props, "label");
+      const inputName = getString(props, "name");
+      const vhField = inputName ? formFields?.get(inputName)?.valueHelp : undefined;
+      const isMany = Boolean(inputName && formFields?.get(inputName)?.relationMany);
       const type = getString(props, "inputType", "text");
       const value = textValue(props.value);
       const isChoice = type === "checkbox" || type === "radio";
-      const optionRows = getString(props, "options", "Option 1\nOption 2")
-        .split(/\r?\n/)
-        .map((row) => row.trim())
-        .filter(Boolean)
-        .map((row) => {
-          const divider = row.indexOf("|");
-          const optionValue = divider < 0 ? row : row.slice(0, divider).trim();
-          const optionLabel = divider < 0 ? row : row.slice(divider + 1).trim() || optionValue;
-          return { value: optionValue, label: optionLabel };
-        });
-      const control = type === "select" ? (
+      const optionRows = vhField
+        ? vhField.options
+        : getString(props, "options", "Option 1\nOption 2")
+          .split(/\r?\n/)
+          .map((row) => row.trim())
+          .filter(Boolean)
+          .map((row) => {
+            const divider = row.indexOf("|");
+            const optionValue = divider < 0 ? row : row.slice(0, divider).trim();
+            const optionLabel = divider < 0 ? row : row.slice(divider + 1).trim() || optionValue;
+            return { value: optionValue, label: optionLabel };
+          });
+      const control = (type === "select" || Boolean(vhField)) ? (
         <select
           id={id}
-          name={getString(props, "name") || undefined}
-          defaultValue={value || undefined}
+          name={inputName || undefined}
+          multiple={isMany}
+          defaultValue={isMany ? (value ? value.split(",").map((s) => s.trim()).filter(Boolean) : []) : (value || undefined)}
           required={getBoolean(props, "required")}
           disabled={editable}
           aria-label={ariaLabel || label || undefined}
           data-ast-node={node.id}
           style={style}
         >
-          <option value="">{getString(props, "placeholder", "Choose an option")}</option>
+          {!isMany && <option value="">{getString(props, "placeholder", "Choose an option")}</option>}
           {optionRows.map((option, index) => <option key={`${node.id}-option-${index}`} value={option.value}>{option.label}</option>)}
         </select>
       ) : (
         <input
           id={id}
-          name={getString(props, "name") || undefined}
+          name={inputName || undefined}
           type={safeInputTypes.has(type) ? type : "text"}
           placeholder={getString(props, "placeholder") || undefined}
           value={isChoice ? getString(props, "optionValue", "yes") : undefined}

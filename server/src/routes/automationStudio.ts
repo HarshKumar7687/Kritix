@@ -57,7 +57,11 @@ router.post("/apps/:appId/integrations", asyncHandler(async (request, response) 
   try {
     const integration = await ApiIntegrationModel.create({
       appId: app._id, workspaceId: app.workspaceId, name: input.name, baseUrl: new URL(input.baseUrl).href.replace(/\/$/, ""),
-      authType: input.authType, headerName: input.authType === "apiKey" ? input.headerName : null, ...credential,
+      authType: input.authType,
+        headerName: input.authType === "apiKey"
+          ? input.headerName ?? "X-API-Key"
+          : null,
+        ...credential,
       createdBy: new Types.ObjectId(getAuthContext(request).userId),
     });
     response.status(201).json({ data: { integration: apiIntegrationView(integration as unknown as Parameters<typeof apiIntegrationView>[0]) } });

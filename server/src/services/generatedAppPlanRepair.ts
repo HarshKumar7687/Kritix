@@ -42,6 +42,7 @@ export async function validateOrRepairGeneratedAppPlan(
     const path = issue.path.map(String).join(".");
     return `${path ? `${path}: ` : ""}${issue.message}`;
   });
+  console.warn(`[AI APP] Repair triggered (${firstIssues.length} issues): ${firstIssues.slice(0, 5).join(" | ")}`);
   const repaired = prepareGeneratedPlan(normalizeGeneratedRoleNames(
     prepared,
     await repair(prepared, firstIssues),
@@ -89,7 +90,7 @@ export function buildGeneratedAppPlanRepairMessages(
         "Keep all already-valid entities, relationships, pages, component content, and permissions unchanged. Preserve every requestedPages entry using its exact title and normalized slug even if the candidate omitted it. Do not replace missing references with a different page. Fix other reported cross-reference errors only when the requirements identify the intended reference unambiguously.",
         "If validation reports a page with no visible content, add a relevant heading and requested content or controls to that page; do not remove the page or change any role grant.",
         "Only Form and Button components support data actions; create/update Forms need editable field children. The Hero component is a visual banner, not a data entity or data page. Use collection bindings only on supported collection components or bind an explicit field/target property.",
-        "Return JSON only with summary, entities, relationships, pages, and roles. Follow the supplied application-plan schema and Kritix component hierarchy.",
+        "Return JSON only with summary, entities, relationships, pages, roles, workflows, dataPermissions, and users. Follow the supplied application-plan schema and Kritix component hierarchy.",
       ].join(" "),
     },
     {

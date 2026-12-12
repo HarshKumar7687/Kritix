@@ -147,9 +147,13 @@ function getBbpRoleAccess(requirements: unknown): BbpRoleAccess | undefined {
     const header = markdownCells(sectionLines[index]!);
     const separator = markdownCells(sectionLines[index + 1]!);
     if (header.length !== separator.length || !separator.every((cell) => /^:?-{3,}:?$/.test(cell))) continue;
-    const pageColumns = header.flatMap((cell, cellIndex) => cell.toLowerCase() === "page" ? [cellIndex] : []);
-    const accessColumns = header.flatMap((cell, cellIndex) => cell.toLowerCase() === "role access" ? [cellIndex] : []);
-    if (pageColumns.length === 0 || accessColumns.length === 0) continue;
+    const isPageAccessTable =
+      header.some((cell) => cell.toLowerCase() === "page") &&
+      header.some((cell) => cell.toLowerCase() === "role access");
+    const isRoleGrantsTable =
+      header.some((cell) => cell.toLowerCase() === "role") &&
+      header.some((cell) => cell.toLowerCase().startsWith("page grants"));
+    if (!isPageAccessTable && !isRoleGrantsTable) continue;
 
     const rows: string[][] = [];
     for (index += 2; index < sectionLines.length && sectionLines[index]!.includes("|"); index += 1) {
@@ -160,9 +164,29 @@ function getBbpRoleAccess(requirements: unknown): BbpRoleAccess | undefined {
   if (tables.length !== 1) return undefined;
 
   const [header, ...rows] = tables[0]!;
+  if (rows.length === 0 || rows.some((row) => row.length !== header!.length)) return undefined;
+
+  const roleColumn = header!.findIndex((cell) => cell.toLowerCase() === "role");
+  const grantsColumn = header!.findIndex((cell) => cell.toLowerCase().startsWith("page grants"));
+  if (roleColumn >= 0 && grantsColumn >= 0) {
+    const roleAccess: BbpRoleAccess = new Map();
+    for (const row of rows) {
+      const roleName = row[roleColumn]?.trim();
+      const grants = row[grantsColumn]?.trim();
+      if (!roleName || !grants) return undefined;
+      if (/^(?:-|—|none|no access)$/i.test(grants)) continue;
+      const pageNames = grants
+        .split(/,|;|<br\s*\/?>/i)
+        .map((entry) => entry.replace(/\s*\(\s*`?[a-z0-9-]+`?\s*\)\s*$/i, "").trim())
+        .filter(Boolean);
+      if (pageNames.length === 0) continue;
+      roleAccess.set(roleName.toLowerCase(), { name: roleName, pageNames });
+    }
+    return roleAccess.size > 0 ? roleAccess : undefined;
+  }
+
   const pageColumn = header!.findIndex((cell) => cell.toLowerCase() === "page");
   const accessColumn = header!.findIndex((cell) => cell.toLowerCase() === "role access");
-  if (rows.length === 0 || rows.some((row) => row.length !== header!.length)) return undefined;
 
   const roleAccess: BbpRoleAccess = new Map();
   const seenPages = new Set<string>();
