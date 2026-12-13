@@ -102,3 +102,90 @@ test("does not overflow page AST root bounds when adding fallback content", asyn
       error.issues.some((issue) => issue.includes("must contain visible content")),
   );
 });
+
+test("hydrates skeleton pages with missing props, props.children, and entity tables/forms/stats", async () => {
+  const generated = {
+    summary: "Marvel superhero workspace",
+    entities: [
+      {
+        name: "Superhero",
+        primaryKey: { name: "id", type: "String" },
+        fields: [
+          { name: "superheroCode", label: "Code", type: "String", required: true, unique: true, autoNumber: { prefix: "MRV-", suffix: "", startAt: 1 } },
+          { name: "name", label: "Name", type: "String", required: true, unique: false },
+          { name: "email", label: "Email", type: "Email", required: true, unique: true },
+          { name: "powerLevel", label: "Power Level", type: "Number", required: true, unique: false },
+        ],
+      },
+    ],
+    relationships: [],
+    roles: [{ name: "Admin", pages: ["home", "dashboard", "superheroes"] }],
+    pages: [
+      {
+        id: "home",
+        name: "Home",
+        slug: "home",
+        ast: {
+          schemaVersion: 1,
+          root: [
+            { id: "00000000-0000-4000-a000-000000000001", type: "Heading" },
+            { id: "00000000-0000-4000-a000-000000000002", type: "Hero" },
+          ],
+        },
+      },
+      {
+        id: "dashboard",
+        name: "Dashboard",
+        slug: "dashboard",
+        ast: {
+          schemaVersion: 1,
+          root: [
+            { id: "00000000-0000-4000-a000-000000000003", type: "Heading" },
+            { id: "00000000-0000-4000-a000-000000000004", type: "Text" },
+          ],
+        },
+      },
+      {
+        id: "superheroes",
+        name: "Superheroes",
+        slug: "superheroes",
+        ast: {
+          schemaVersion: 1,
+          root: [
+            { id: "00000000-0000-4000-a000-000000000005", type: "Heading" },
+            {
+              id: "00000000-0000-4000-a000-000000000006",
+              type: "Section",
+              props: {
+                children: [
+                  { id: "00000000-0000-4000-a000-000000000007", type: "Grid", props: { columns: 2 } },
+                ],
+              },
+            },
+          ],
+        },
+      },
+    ],
+  };
+
+  let repairCalls = 0;
+  const result = await validateOrRepairGeneratedAppPlan(generated, async () => {
+    repairCalls += 1;
+    return generated;
+  });
+
+  assert.equal(repairCalls, 0);
+  assert.equal(result.pages[0]!.ast.root[0]!.props.text, "Home");
+  assert.equal(result.pages[0]!.ast.root[1]!.props.title, "Home");
+  assert.ok(result.pages[0]!.ast.root.some((node) => node.type === "Section"));
+  assert.ok(result.pages[1]!.ast.root.some((node) => node.type === "Section" && node.children?.some((c) => c.type === "Grid")));
+  const superheroesSection = result.pages[2]!.ast.root[1]!;
+  assert.equal(superheroesSection.children?.[0]?.type, "Grid");
+  const synthesizedSection = result.pages[2]!.ast.root[2]!;
+  const stack = synthesizedSection.children?.[0]!;
+  assert.equal(stack.type, "Stack");
+  assert.equal(stack.children?.[0]?.type, "Table");
+  assert.equal(stack.children?.[0]?.dataBinding?.entityName, "Superhero");
+  assert.equal(stack.children?.[2]?.type, "Form");
+  assert.equal(stack.children?.[2]?.dataAction?.entityName, "Superhero");
+});

@@ -37,6 +37,7 @@ import { formatValueHelpQueryLabel } from "../services/valueHelpService.js";
 import { getAppAssetsBucket, supportedImageTypes } from "../assets/gridFs.js";
 import { imageSignatureMatches } from "../assets/imageValidation.js";
 import { setRuntimePageCachePolicy } from "../services/runtimePageCache.js";
+import { getCachedJson, runtimeAppCacheKey, setCachedJson } from "../services/redisClient.js";
 
 const router = Router();
 
@@ -319,8 +320,14 @@ async function relationGroupLabels(
 }
 
 async function publishedApp(appSlug: string) {
+  const cacheKey = runtimeAppCacheKey(appSlug);
+  const cached = await getCachedJson<Record<string, unknown>>(cacheKey);
+  if (cached) {
+    return AppModel.hydrate(cached);
+  }
   const app = await AppModel.findOne({ slug: appSlug, isPublished: true });
   if (!app) throw notFound("Published app not found.");
+  await setCachedJson(cacheKey, app.toObject(), 300);
   return app;
 }
 

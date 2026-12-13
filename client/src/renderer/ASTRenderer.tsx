@@ -724,8 +724,8 @@ function resolveJson(value: JsonValue, data: JsonObject | undefined): JsonValue 
   return value;
 }
 
-function resolveProps(props: JsonObject, data: JsonObject | undefined): JsonObject {
-  return Object.fromEntries(Object.entries(props).map(([key, value]) => [key, resolveJson(value, data)]));
+function resolveProps(props: JsonObject | undefined, data: JsonObject | undefined): JsonObject {
+  return Object.fromEntries(Object.entries(props ?? {}).map(([key, value]) => [key, resolveJson(value, data)]));
 }
 
 function safeStyle(style: ComponentNode["style"]): CSSProperties {

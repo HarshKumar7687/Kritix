@@ -10,6 +10,7 @@ import { AppVersionHistory } from "./AppVersionHistory.js";
 import { AppFileStorage } from "./AppFileStorage.js";
 import { ValueHelpStudio } from "./ValueHelpStudio.js";
 import { WorkflowStudio } from "./WorkflowStudio.js";
+import { applyDocumentSeo, DEFAULT_SEO_DESCRIPTION } from "../seo/documentMeta.js";
 
 type BackendEntity = {
   id: string;
@@ -226,6 +227,7 @@ function RecordDialog({
   const [saving, setSaving] = useState(false);
   const [uploadingField, setUploadingField] = useState<string | null>(null);
   const [error, setError] = useState("");
+
   useEffect(() => {
     let active = true;
     const relationFields = entity.fields.filter((field) => field.type === "Relation" && field.relationEntityId);
@@ -569,6 +571,15 @@ export function BackendStudio({ app }: { app: StudioApp }) {
     setEndUsers(endUserResult.accounts);
     setSelectedEntityId((current) => entityResult.entities.some((entity) => entity.id === current) ? current : entityResult.entities[0]?.id ?? "");
   }, [app.id, token]);
+
+  useEffect(() => {
+    applyDocumentSeo({
+      title: `Backend ${app.name} — Kritix Studio`,
+      description: DEFAULT_SEO_DESCRIPTION,
+      robots: "noindex, nofollow",
+      canonicalPath: `/backend/${encodeURIComponent(app.id)}`,
+    });
+  }, [app.id, app.name]);
 
   useEffect(() => {
     let active = true;

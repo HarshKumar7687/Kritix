@@ -3,9 +3,11 @@ import { createApp } from "./app.js";
 import { env } from "./config/env.js";
 import { connectToDatabase, disconnectFromDatabase } from "./db/connect.js";
 import { closeOllamaDispatcher } from "./services/ollamaHttp.js";
+import { connectRedis, disconnectRedis } from "./services/redisClient.js";
 
 async function start(): Promise<void> {
   await connectToDatabase();
+  await connectRedis();
   const app = createApp();
   const server: Server = await new Promise((resolve, reject) => {
     const listeningServer = app.listen(env.PORT, "0.0.0.0", () => resolve(listeningServer));
@@ -27,6 +29,7 @@ async function start(): Promise<void> {
         server.close((error) => (error ? reject(error) : resolve()));
       });
       await closeOllamaDispatcher();
+      await disconnectRedis();
       await disconnectFromDatabase();
     } catch (error) {
       console.error("The API server did not close cleanly.", error);

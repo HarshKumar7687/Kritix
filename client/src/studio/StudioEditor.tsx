@@ -15,6 +15,7 @@ import { StudioHeader, type DeviceMode, type SaveState } from "./StudioHeader.js
 import { AppModeSwitchbar } from "./AppModeSwitchbar.js";
 import type { StudioApp } from "./types.js";
 import { useStudioAppearance } from "./StudioAppearance.js";
+import { applyDocumentSeo, DEFAULT_SEO_DESCRIPTION } from "../seo/documentMeta.js";
 
 interface HistoryState {
   ast: AppAst;
@@ -244,6 +245,15 @@ export function StudioEditor({ initialApp }: { initialApp: StudioApp }) {
       if (pendingSaveRef.current === request) pendingSaveRef.current = null;
     }
   }, [activeTheme, app.id, currentPages, savedSnapshot, token]);
+
+  useEffect(() => {
+    applyDocumentSeo({
+      title: `Design ${app.name} — Kritix Studio`,
+      description: DEFAULT_SEO_DESCRIPTION,
+      robots: "noindex, nofollow",
+      canonicalPath: `/frontend/${encodeURIComponent(app.id)}`,
+    });
+  }, [app.id, app.name]);
 
   useEffect(() => {
     if (publishing) return;

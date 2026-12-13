@@ -5,6 +5,7 @@ import type { StudioApp } from "./types.js";
 import { AppearanceToggle, useStudioAppearance } from "./StudioAppearance.js";
 import { AIFullStackAppWizard } from "./AIFullStackAppWizard.js";
 import { BlueprintGenerationModal } from "./BlueprintGenerationModal.js";
+import { applyDocumentSeo, DEFAULT_SEO_DESCRIPTION } from "../seo/documentMeta.js";
 
 function makeSlug(value: string): string {
   const base = value.toLowerCase().normalize("NFKD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 44) || "app";
@@ -42,6 +43,14 @@ export function ProjectDashboard() {
   const [renameError, setRenameError] = useState("");
   const [renaming, setRenaming] = useState(false);
   const [deletingApp, setDeletingApp] = useState<StudioApp | null>(null);
+  useEffect(() => {
+    applyDocumentSeo({
+      title: "Your Apps — Kritix Studio",
+      description: DEFAULT_SEO_DESCRIPTION,
+      robots: "noindex, nofollow",
+      canonicalPath: "/",
+    });
+  }, []);
   const [deleting, setDeleting] = useState(false);
 
   const workspaceId = user?.workspaceIds[0];

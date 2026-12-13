@@ -30,6 +30,7 @@ import { AppWorkflowModel } from "../models/AppWorkflow.js";
 import { AppValueHelpModel } from "../models/AppValueHelp.js";
 import { AppReusableComponentModel } from "../models/AppReusableComponent.js";
 import { saveAppVersionSnapshot } from "../services/appVersionHistory.js";
+import { invalidatePublishedAppCache } from "../services/redisClient.js";
 
 const router = Router();
 
@@ -216,6 +217,7 @@ router.patch(
       { new: true, runValidators: true },
     );
     if (!updated) throw conflict("The app changed since it was loaded. Reload it and retry your update.");
+    await invalidatePublishedAppCache(updated.slug);
     response.status(200).json({ data: { app: appView(updated) } });
   }),
 );
@@ -259,6 +261,7 @@ router.delete(
     await EntityModel.deleteMany({ appId: app._id, workspaceId: app.workspaceId });
     await AppRecordModel.deleteMany({ appId: app._id, workspaceId: app.workspaceId });
     await AppModel.deleteOne({ _id: app._id, workspaceId: app.workspaceId });
+    await invalidatePublishedAppCache(app.slug);
     response.status(204).end();
   }),
 );
@@ -300,6 +303,7 @@ router.post(
       { new: true, runValidators: true },
     );
     if (!restored) throw conflict("The app changed while the restore was running. Reload it and retry.");
+    await invalidatePublishedAppCache(restored.slug);
     response.status(200).json({ data: { app: appView(restored) } });
   }),
 );
@@ -317,6 +321,7 @@ async function setPublishedState(request: Request, response: Response, published
     { new: true, runValidators: true },
   );
   if (!updated) throw conflict("The app changed since it was loaded. Reload it and retry this action.");
+  await invalidatePublishedAppCache(updated.slug);
   response.status(200).json({ data: { app: appView(updated) } });
 }
 

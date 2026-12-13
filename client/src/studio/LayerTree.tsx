@@ -17,12 +17,13 @@ function LayerItem({
   const [expanded, setExpanded] = useState(true);
   const hasChildren = Boolean(node.children?.length);
   const selected = selectedNodeId === node.id;
-  const label = typeof node.props.text === "string"
-    ? node.props.text
-    : typeof node.props.title === "string"
-      ? node.props.title
-      : typeof node.props.label === "string"
-        ? node.props.label
+  const props = node.props ?? {};
+  const label = typeof props.text === "string"
+    ? props.text
+    : typeof props.title === "string"
+      ? props.title
+      : typeof props.label === "string"
+        ? props.label
         : node.type;
   const compactLabel = label.length > 22 ? `${label.slice(0, 20)}…` : label;
 

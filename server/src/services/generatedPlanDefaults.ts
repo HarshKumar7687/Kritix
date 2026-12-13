@@ -76,11 +76,42 @@ function defaultFormFieldsForEntity(entity: Record<string, unknown>, existingIds
   return inputs;
 }
 
+function firstNonEmptyString(props: Record<string, unknown>, keys: string[]): string | undefined {
+  for (const key of keys) {
+    const value = props[key];
+    if (typeof value === "string" && value.trim().length > 0) return value.trim();
+  }
+  return undefined;
+}
+
+function hydrateEmptyNodeProps(
+  type: string,
+  props: Record<string, unknown>,
+  pageName: string,
+): Record<string, unknown> {
+  if (type === "Heading" && !firstNonEmptyString(props, ["text", "title", "label"])) {
+    return { ...props, text: pageName, level: typeof props.level === "number" ? props.level : 1 };
+  }
+  if (type === "Text" && !firstNonEmptyString(props, ["text", "content", "label"])) {
+    return { ...props, text: `Manage and explore ${pageName} records and details.` };
+  }
+  if (type === "Hero" && !firstNonEmptyString(props, visibleHeroProps)) {
+    return {
+      ...props,
+      eyebrow: "Workspace",
+      title: pageName,
+      description: `Centralized workspace for ${pageName.toLowerCase()}, live records, and team workflows.`,
+    };
+  }
+  return props;
+}
+
 function repairPageNodes(
   nodes: unknown[],
   entitiesByKey: Map<string, string>,
   entitiesByName: Map<string, Record<string, unknown>>,
   existingIds: Set<string>,
+  pageName = "This page",
 ): unknown[] {
   return nodes.map((rawNode) => {
     if (!isRecord(rawNode)) return rawNode;
@@ -91,7 +122,18 @@ function repairPageNodes(
       existingIds.add(id);
     }
 
-    const next: Record<string, unknown> = { ...rawNode, id };
+    const rawProps = isRecord(rawNode.props) ? { ...rawNode.props } : {};
+    let rawChildren = Array.isArray(rawNode.children) ? rawNode.children : undefined;
+    if (!rawChildren && Array.isArray(rawProps.children)) {
+      rawChildren = rawProps.children;
+      delete rawProps.children;
+    }
+
+    const hydratedProps = typeof rawNode.type === "string"
+      ? hydrateEmptyNodeProps(rawNode.type, rawProps, pageName)
+      : rawProps;
+
+    const next: Record<string, unknown> = { ...rawNode, id, props: hydratedProps };
     if (isRecord(rawNode.dataBinding)) {
       const resolvedEntity = resolveEntityName(rawNode.dataBinding.entityName, entitiesByKey);
       if (resolvedEntity) {
@@ -114,8 +156,8 @@ function repairPageNodes(
       }
     }
 
-    const children = Array.isArray(rawNode.children)
-      ? repairPageNodes(rawNode.children, entitiesByKey, entitiesByName, existingIds)
+    const children = rawChildren
+      ? repairPageNodes(rawChildren, entitiesByKey, entitiesByName, existingIds, pageName)
       : undefined;
 
     if (
@@ -144,6 +186,11 @@ function hasVisiblePageContent(nodes: unknown[]): boolean {
       !visibleHeroProps.some((key) => typeof node.props === "object" && node.props !== null &&
         typeof (node.props as Record<string, unknown>)[key] === "string" &&
         ((node.props as Record<string, string>)[key]!.trim().length > 0))) {
+      if (Array.isArray(node.children)) pending.push(...node.children);
+      continue;
+    }
+    if ((node.type === "Heading" || node.type === "Text") &&
+      (!isRecord(node.props) || !firstNonEmptyString(node.props, ["text", "title", "label", "content"]))) {
       if (Array.isArray(node.children)) pending.push(...node.children);
       continue;
     }
@@ -248,10 +295,196 @@ export function normalizeGeneratedPlanDefaults(value: unknown): unknown {
       .filter((item): item is NonNullable<typeof item> => item !== null)
     : value.relationships;
 
+const dataRichComponentTypes = new Set([
+  "Table", "Form", "Chart", "Stat", "MetricGrid", "List", "Repeater", "Timeline", "Callout",
+]);
+
+function hasRichOrBoundContent(nodes: unknown[]): boolean {
+  const pending = [...nodes];
+  while (pending.length > 0) {
+    const node = pending.pop();
+    if (!isRecord(node)) continue;
+    if (isRecord(node.dataBinding) || isRecord(node.dataAction)) return true;
+    if (typeof node.type === "string" && dataRichComponentTypes.has(node.type)) return true;
+    if (Array.isArray(node.children)) pending.push(...node.children);
+  }
+  return false;
+}
+
+function collectNodeIds(nodes: unknown[], target: Set<string>): void {
+  const pending = [...nodes];
+  while (pending.length > 0) {
+    const node = pending.pop();
+    if (!isRecord(node)) continue;
+    if (typeof node.id === "string") target.add(node.id);
+    if (Array.isArray(node.children)) pending.push(...node.children);
+  }
+}
+
+function visibleFieldNamesForEntity(entity: Record<string, unknown>): string[] {
+  const fields = Array.isArray(entity.fields) ? entity.fields.filter(isRecord) : [];
+  return fields
+    .map((field) => (typeof field.name === "string" ? field.name : ""))
+    .filter((name) => Boolean(name) && name !== "id" && name !== "owner")
+    .slice(0, 5);
+}
+
+function enrichSkeletonPageContent(
+  page: Record<string, unknown>,
+  entitiesByKey: Map<string, string>,
+  entitiesByName: Map<string, Record<string, unknown>>,
+): Record<string, unknown> {
+  if (entitiesByName.size === 0 || !isRecord(page.ast) || !Array.isArray(page.ast.root)) return page;
+  if (page.ast.root.length >= 498 || hasRichOrBoundContent(page.ast.root)) return page;
+
+  const pageName = typeof page.name === "string" && page.name.trim() ? page.name.trim() : "Page";
+  const pageSlug = typeof page.slug === "string" ? page.slug.trim().toLowerCase() : "";
+  const existingIds = new Set<string>();
+  collectNodeIds(page.ast.root, existingIds);
+
+  const matchedEntityName = resolveEntityName(pageName, entitiesByKey) ?? resolveEntityName(pageSlug, entitiesByKey);
+  const matchedEntity = matchedEntityName ? entitiesByName.get(matchedEntityName) : undefined;
+  const additions: unknown[] = [];
+
+  if (matchedEntityName && matchedEntity) {
+    const visibleFields = visibleFieldNamesForEntity(matchedEntity);
+    additions.push({
+      id: createUniqueId(existingIds),
+      type: "Section",
+      props: { padding: "md" },
+      children: [
+        {
+          id: createUniqueId(existingIds),
+          type: "Stack",
+          props: { direction: "column", gap: 20 },
+          children: [
+            {
+              id: createUniqueId(existingIds),
+              type: "Table",
+              props: {
+                title: `${pageName} Directory`,
+                ...(visibleFields.length > 0 ? { visibleFields } : {}),
+              },
+              dataBinding: { entityName: matchedEntityName, mode: "collection" },
+            },
+            {
+              id: createUniqueId(existingIds),
+              type: "Heading",
+              props: { text: `Add ${matchedEntityName}`, level: 3 },
+            },
+            {
+              id: createUniqueId(existingIds),
+              type: "Form",
+              props: {
+                submitLabel: `Create ${matchedEntityName}`,
+                successMessage: `${matchedEntityName} created successfully.`,
+              },
+              dataAction: { entityName: matchedEntityName, action: "create" },
+              children: defaultFormFieldsForEntity(matchedEntity, existingIds),
+            },
+          ],
+        },
+      ],
+    });
+  } else if (/^(?:dashboard|analytics|overview|reports?)$/i.test(pageSlug || pageName)) {
+    const entities = Array.from(entitiesByName.entries()).slice(0, 4);
+    const statCards = entities.map(([entityName]) => ({
+      id: createUniqueId(existingIds),
+      type: "Stat",
+      props: { label: `Total ${entityName}`, caption: "Live records" },
+      dataBinding: { entityName, mode: "collection", targetProp: "value" },
+    }));
+    const chartEntityEntry = entities.find(([, entity]) =>
+      Array.isArray(entity.fields) && entity.fields.some((f) => isRecord(f) && f.type === "String" && !isRecord(f.autoNumber) && f.name !== "id"),
+    );
+    const chartField = chartEntityEntry?.[1] && Array.isArray(chartEntityEntry[1].fields)
+      ? chartEntityEntry[1].fields.find((f): f is Record<string, unknown> => isRecord(f) && f.type === "String" && !isRecord(f.autoNumber) && f.name !== "id")
+      : undefined;
+    const sectionChildren: unknown[] = [
+      {
+        id: createUniqueId(existingIds),
+        type: "Grid",
+        props: { columns: Math.min(4, Math.max(1, statCards.length)), gap: 16 },
+        children: statCards,
+      },
+    ];
+    additions.push({
+      id: createUniqueId(existingIds),
+      type: "Section",
+      props: { padding: "md" },
+      children: sectionChildren,
+    });
+    if (chartEntityEntry && chartField && typeof chartField.name === "string") {
+      additions.push({
+        id: createUniqueId(existingIds),
+        type: "Chart",
+        props: { title: `${chartEntityEntry[0]} Breakdown`, chartType: "bar" },
+        dataBinding: { entityName: chartEntityEntry[0], mode: "collection", groupBy: chartField.name },
+      });
+    }
+  } else if (/^home$/i.test(pageSlug || pageName)) {
+    const statCards = Array.from(entitiesByName.keys()).slice(0, 3).map((entityName) => ({
+      id: createUniqueId(existingIds),
+      type: "Stat",
+      props: { label: `Total ${entityName}`, caption: "Active in workspace" },
+      dataBinding: { entityName, mode: "collection", targetProp: "value" },
+    }));
+    if (statCards.length > 0) {
+      additions.push({
+        id: createUniqueId(existingIds),
+        type: "Section",
+        props: { padding: "md" },
+        children: [
+          {
+            id: createUniqueId(existingIds),
+            type: "Grid",
+            props: { columns: statCards.length, gap: 16 },
+            children: statCards,
+          },
+        ],
+      });
+    }
+  } else if (/^settings?$/i.test(pageSlug || pageName)) {
+    additions.push({
+      id: createUniqueId(existingIds),
+      type: "Section",
+      props: { padding: "md" },
+      children: [
+        {
+          id: createUniqueId(existingIds),
+          type: "Box",
+          props: {},
+          children: [
+            {
+              id: createUniqueId(existingIds),
+              type: "Callout",
+              props: {
+                variant: "info",
+                title: "Workspace Administration",
+                message: "Manage user accounts, role permissions, workflows, and entity schemas in Backend Studio.",
+              },
+            },
+          ],
+        },
+      ],
+    });
+  }
+
+  if (additions.length === 0) return page;
+  return {
+    ...page,
+    ast: {
+      ...page.ast,
+      root: [...page.ast.root, ...additions],
+    },
+  };
+}
+
   const pages = Array.isArray(value.pages)
     ? value.pages.map((page) => {
       if (!isRecord(page)) return page;
       let nextPage = page;
+      const pageName = typeof page.name === "string" && page.name.trim() ? page.name.trim() : "This page";
       if (typeof page.slug === "string" && !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(page.slug)) {
         const normalizedSlug = page.slug
           .normalize("NFKD")
@@ -264,10 +497,10 @@ export function normalizeGeneratedPlanDefaults(value: unknown): unknown {
       }
       if (isRecord(page.ast) && Array.isArray(page.ast.root)) {
         const existingIds = new Set<string>();
-        const repairedRoot = repairPageNodes(page.ast.root, entitiesByKey, entitiesByName, existingIds);
+        const repairedRoot = repairPageNodes(page.ast.root, entitiesByKey, entitiesByName, existingIds, pageName);
         nextPage = { ...nextPage, ast: { ...page.ast, root: repairedRoot } };
       }
-      return addVisiblePageFallback(nextPage);
+      return enrichSkeletonPageContent(addVisiblePageFallback(nextPage), entitiesByKey, entitiesByName);
     })
     : value.pages;
 

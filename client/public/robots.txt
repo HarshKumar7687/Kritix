@@ -1,0 +1,10 @@
+User-agent: *
+Allow: /
+Allow: /live/
+Disallow: /api/
+Disallow: /edit/
+Disallow: /backend/
+Disallow: /frontend/
+Disallow: /open/
+
+Sitemap: /sitemap.xml

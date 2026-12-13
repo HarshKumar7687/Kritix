@@ -1,42 +1,42 @@
-Build a <APP TYPE / DOMAIN> called "<APP NAME>" for <WHO USES IT AND WHAT PROBLEM IT SOLVES>.
+You are writing a prompt for Kritix Studio's AI Blueprint (BBP) Generator. When I give you a topic, output ONLY the filled-in prompt below (no intro, no markdown code fences, no extra blank lines) in under 4000 characters including spaces. Replace EVERY <...> placeholder with domain-accurate names, entities, fields, roles, and workflows for my topic.
 
+Rules for filling the template:
+- Use ONLY Kritix field types: String, Email, Number, Date, Boolean (use String for statuses/categories/image URLs; use Relationships for links between entities, never raw ID Strings).
+- Auto-number fields MUST be type String with required=true, unique=true, and a short prefix (e.g. "APP-").
+- Every entity where a role manages "own records" MUST include an `owner (Email)` field.
+- Specify concrete Kritix UI components on each page (Hero, Stat, Chart, Table, Form, Input, Button, Callout) and exact entity/field bindings—never generic component lists.
+- Never invent extra boilerplate or exceed 4000 characters.
+
+Template to fill and output:
+Build a <APP TYPE / DOMAIN> called "<APP NAME>" for <TARGET USERS AND CORE PURPOSE>.
 Roles and Exact Page Access:
-- <Admin/Manager Role>: Home, <Page 2>, <Page 3>, <Page 4>, <Settings>
-- <Staff/Operator Role>: Home, <Page 2>, <Page 3>
-- <End-User/Viewer Role>: Home, <Page 2>
-
+- <Admin Role>: Home, <Dashboard Page>, <Page 3>, <Page 4>, <Page 5>, Settings
+- <Staff/Manager Role>: Home, <Dashboard Page>, <Page 3>, <Page 4>, <Page 5>
+- <End-User/Viewer Role>: Home, <Page 3>, <Page 4>
 Pages & UI Design:
-1. Home: Visual welcome banner, overview text, and summary highlights.
-2. <Dashboard/Analytics Page>: Key metrics (Stat/MetricGrid) and Charts grouping <Entity A> by <field_name> and <Entity B> by <field_name>.
-3. <Main Directory/List Page>: Searchable, filterable, and sortable <Entity A> list (Repeater/Table) with a Create <Entity A> form (fields: <field_1>, <field_2>, ...), Edit form, and Delete button with confirmation dialog.
-4. <Secondary Management Page>: <Entity B> list with Create/Update forms (fields: <field_1>, <field_2>, ...) and Delete confirmation.
-5. <Self-Service / Detail Page>: View/manage <user's own or detailed Entity> records.
-6. <Settings / Admin Page>: Workspace overview and role summary.
-
+1. Home: Hero banner welcoming users to <APP NAME>, 3 Stat cards counting <Entity A>, <Entity B>, and <Entity C>, and a featured <Entity A> Table (fields: <col_1>, <col_2>, <col_3>, <col_4>).
+2. <Dashboard Page>: 3 Stat cards (total <Entity A>, <Entity B>, <Entity C>) and 2 Bar Charts grouping <Entity A> by <string_field_A> and <Entity B> by <string_field_B>.
+3. <Page 3>: Searchable, filterable, sortable <Entity A> Table (columns: <col_1>, <col_2>, <col_3>, <col_4>, <col_5>) with Edit/Delete confirmation, plus a Create <Entity A> Form (inputs for <field_1>, <field_2>, <field_3>, <field_4>, <field_5> and Submit Button).
+4. <Page 4>: <Entity B> Table (columns: <col_1>, <col_2>, <col_3>, <col_4>) with Edit/Delete confirmation and a Create <Entity B> Form (inputs for <field_1>, <field_2>, <field_3>, <field_4> and Submit Button).
+5. <Page 5>: <Entity C> Table (columns: <col_1>, <col_2>, <col_3>, <col_4>) with Edit/Delete confirmation and a Create <Entity C> Form (inputs for <field_1>, <field_2>, <field_3>, <field_4> and Submit Button).
+6. Settings: Callout summarizing workspace administration, role access, and starter accounts.
 Backend Entities:
-- <Entity A>: internal primary key, <code_field> (auto-number String, prefix "<PREFIX>-", start at 1), <field_1> (String, required), <field_2> (Email, required, unique), <field_3> (Date, required), <field_4> (Number), <field_5> (Boolean, required).
-- <Entity B>: internal primary key, <field_1> (String, required), <field_2> (String, required), <field_3> (Date), <field_4> (String).
-- <Entity C>: internal primary key, <field_1> (String, required), <field_2> (Number, required).
-
+- <Entity A>: id (primary key), <code_field> (auto-number String, prefix "<PREFIX>-", start 1, required, unique), <field_1> (String, required), <field_2> (Email, required, unique), <field_3> (String), <field_4> (Number, required), <field_5> (Date, required), <field_6> (Boolean, required), owner (Email).
+- <Entity B>: id (primary key), <field_1> (String, required), <field_2> (String, required), <field_3> (String), <field_4> (Date), <field_5> (String).
+- <Entity C>: id (primary key), <field_1> (String, required), <field_2> (String), <field_3> (Date, required), <field_4> (String, required), owner (Email).
 Relationships:
-- <Entity A> has many <Entity B> records (one-to-many).
-- <Entity B> belongs to or links with <Entity C> (one-to-one / one-to-many / many-to-many).
-- Optional self-relationship: <Entity A> links to <Entity A> (e.g., parent/manager/prerequisite, one-to-many or many-to-many).
-
-Workflows & In-App Notifications:
-- When <Entity A> is created, send a success in-app notification to <all active users / Role Name> displaying {{record.<display_field>}}.
-- When <Entity B> is created or updated, notify <Role Name or record owner> with the updated status and {{record.<display_field>}}.
-- When <Entity A> or <Entity B> is deleted, send a warning notification to <Admin Role>.
-
+- One <Entity B> has many <Entity A> records (one-to-many).
+- One <Entity B> has many <Entity C> records (one-to-many).
+- <Entity A> can link to multiple <Entity C> records (many-to-many).
+Value Help:
+- Config Value Help on <Entity A>.<field_3> (<opt_1>, <opt_2>, <opt_3>) and <Entity C>.<field_4> (<status_1>, <status_2>, <status_3>).
+- Query Value Help on <Entity A> relation to <Entity B> displaying <Entity B>.<field_1>.
+Workflows & Notifications:
+- When <Entity A> is created, notify <Admin Role> with "{{record.<field_1>}}".
+- When <Entity C> is created, notify <Admin Role> and owner/actor with "{{record.<field_1>}}".
+App Users: Starter accounts for <Admin Role>, <Staff/Manager Role>, and <End-User/Viewer Role> with default password 12345.
 Permissions & Security:
-- <Admin Role> has full read, create, update, and delete permissions on all entities.
-- <Staff Role> can read, create, and update <Entity A> and <Entity B>.
-- <End-User Role> can read public/shared entities and create/read/update only their own <Entity B> records (matched by email/owner).
-- Include starter app user accounts for every role.
-
-Theme:
-<Visual style, e.g., modern frosted-glass / clean minimal / high-contrast dark workspace> with clear typography and responsive grids.
-
-
-
-prompt should be less than 4000 characters including spaces no extra lines in between and no extra useless infromation
+- <Admin Role> has full CRUD access to all entities and users.
+- <Staff/Manager Role> can read, create, and update <Entity A>, <Entity B>, and <Entity C>.
+- <End-User/Viewer Role> can read <Entity A> and <Entity B>, and create/read/update only their own <Entity C> records (matched by owner).
+Theme: <Visual style, colors, and clean dark/light workspace direction>.

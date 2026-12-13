@@ -734,6 +734,7 @@ export function normalizeAppAstHierarchy(ast: unknown): unknown;
 export function normalizeAppAstHierarchy(value: unknown): unknown {
   if (typeof value !== "object" || value === null || !("root" in value) || !Array.isArray(value.root)) return value;
   const lifted: unknown[] = [];
+  let changed = false;
   const normalizeNodes = (nodes: unknown[], parentType?: ComponentType): unknown[] => {
     const result: unknown[] = [];
     for (const rawNode of nodes) {
@@ -742,16 +743,39 @@ export function normalizeAppAstHierarchy(value: unknown): unknown {
         continue;
       }
 
-      const node = "children" in rawNode && Array.isArray(rawNode.children)
-        ? { ...rawNode, children: normalizeNodes(rawNode.children, rawNode.type as ComponentType) }
-        : rawNode;
-      if (parentType && !canContainComponent(parentType, rawNode.type as ComponentType)) lifted.push(node);
-      else result.push(node);
+      const rawRecord = rawNode as Record<string, unknown>;
+      const rawProps = typeof rawRecord.props === "object" && rawRecord.props !== null && !Array.isArray(rawRecord.props)
+        ? { ...(rawRecord.props as Record<string, unknown>) }
+        : {};
+      if (rawRecord.props !== rawProps && (typeof rawRecord.props !== "object" || rawRecord.props === null || Array.isArray(rawRecord.props))) {
+        changed = true;
+      }
+
+      let rawChildren = Array.isArray(rawRecord.children) ? rawRecord.children : undefined;
+      if (!rawChildren && Array.isArray(rawProps.children)) {
+        rawChildren = rawProps.children;
+        delete rawProps.children;
+        changed = true;
+      }
+
+      const normalizedChildren = rawChildren ? normalizeNodes(rawChildren, rawNode.type as ComponentType) : undefined;
+      const node = {
+        ...rawRecord,
+        props: rawProps,
+        ...(normalizedChildren !== undefined ? { children: normalizedChildren } : {}),
+      };
+      if (parentType && !canContainComponent(parentType, rawNode.type as ComponentType)) {
+        lifted.push(node);
+        changed = true;
+      } else {
+        result.push(node);
+      }
     }
     return result;
   };
   const root = normalizeNodes(value.root);
-  return lifted.length === 0 ? value : { ...value, root: [...root, ...lifted] };
+  if (!changed && lifted.length === 0) return value;
+  return { ...value, root: [...root, ...lifted] };
 }
 
 export interface AppPage {

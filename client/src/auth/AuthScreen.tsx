@@ -1,6 +1,7 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { useAuth } from "./AuthContext.js";
 import { PasswordVisibilityInput } from "../PasswordVisibilityInput.js";
+import { applyDocumentSeo, DEFAULT_SEO_DESCRIPTION, DEFAULT_SEO_TITLE } from "../seo/documentMeta.js";
 
 export function AuthScreen() {
   const { login, register } = useAuth();
@@ -11,6 +12,15 @@ export function AuthScreen() {
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+
+  useEffect(() => {
+    applyDocumentSeo({
+      title: DEFAULT_SEO_TITLE,
+      description: DEFAULT_SEO_DESCRIPTION,
+      robots: "index, follow",
+      canonicalPath: "/",
+    });
+  }, []);
 
   const submit = async (event: FormEvent<HTMLFormElement>): Promise<void> => {
     event.preventDefault();

@@ -27,7 +27,7 @@ const appSchema = new Schema<AppShape>(
     pages: { type: Schema.Types.Mixed, required: true, default: defaultAppPages },
     isPublished: { type: Boolean, required: true, default: false },
   },
-  { timestamps: true, versionKey: false },
+  { timestamps: true, versionKey: false, minimize: false },
 );
 
 appSchema.index({ slug: 1 }, { unique: true, name: "apps_slug_unique" });

@@ -7,6 +7,7 @@ import type { StudioApp } from "./studio/types.js";
 import type { AppPage } from "@kritix/shared";
 import { LivePageNavigation } from "./LivePageNavigation.js";
 import { PasswordVisibilityInput } from "./PasswordVisibilityInput.js";
+import { applyDocumentSeo } from "./seo/documentMeta.js";
 
 type LivePage = Pick<AppPage, "id" | "name" | "slug" | "ast">;
 type LiveAppData = Pick<StudioApp, "name" | "slug" | "activeTheme" | "ast"> & { pages?: LivePage[] };
@@ -178,7 +179,13 @@ export function LiveApp({ appSlug, pageSlug }: { appSlug: string; pageSlug?: str
     )
       .then(({ app, user }) => {
         if (controller.signal.aborted) return;
-        document.title = `${app.name} · Kritix`;
+        const pagePath = pageSlug ? `/live/${encodeURIComponent(appSlug)}/${encodeURIComponent(pageSlug)}` : `/live/${encodeURIComponent(appSlug)}`;
+        applyDocumentSeo({
+          title: `${app.name} — Built with Kritix Studio`,
+          description: `Open ${app.name}, a live web application built with Kritix Studio no-code & AI builder.`,
+          robots: "index, follow",
+          canonicalPath: pagePath,
+        });
         setPreset(app.activeTheme);
         setState({ status: "ready", app, user: user ?? null });
       })

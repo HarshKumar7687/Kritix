@@ -7,6 +7,17 @@ Kritix is a TypeScript monorepo for a multi-tenant visual web application builde
 - Node.js 20.11 or later
 - npm 10 or later
 - MongoDB 7 or later
+- Redis 7 or later (optional in local dev; included automatically in Docker Compose)
+- Docker & Docker Compose (for containerized Nginx + API + Redis + MongoDB hosting)
+
+## Docker & Nginx Hosting (Production / Self-Hosting)
+
+1. Set strong production secrets (`JWT_SECRET`, `INTEGRATION_ENCRYPTION_KEY`) and your public URL (`PUBLIC_SITE_URL=https://yourdomain.com`, `CLIENT_ORIGINS=https://yourdomain.com`).
+2. Start all services (`mongodb`, `redis`, `api`, `nginx`) with:
+   `docker compose up --build -d`
+3. Provision MongoDB indexes once:
+   `docker compose exec api node server/dist/scripts/createIndexes.js`
+4. Open `http://localhost` (or your domain via Nginx). Nginx serves static Vite assets, caches immutable bundles, proxies `/api` to the API container, and serves `/robots.txt` and dynamic `/sitemap.xml` for SEO.
 
 ## Local setup
 

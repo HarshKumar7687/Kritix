@@ -1,10 +1,15 @@
 import cors from "cors";
 import express from "express";
 import helmet from "helmet";
+import mongoose from "mongoose";
 import { env } from "./config/env.js";
 import { HttpError } from "./http/errors.js";
+import { asyncHandler } from "./http/asyncHandler.js";
 import { errorHandler, notFoundHandler } from "./http/errorHandler.js";
 import { aiRateLimit, assetReadRateLimit, authRateLimit, runtimeRateLimit } from "./middleware/rateLimits.js";
+import { AppModel } from "./models/App.js";
+import { getCachedJson, getRedisHealth, setCachedJson, SITEMAP_CACHE_KEY } from "./services/redisClient.js";
+import { buildRobotsTxt, buildSitemapXml } from "./services/seoSitemap.js";
 import { appRouter } from "./routes/apps.js";
 import { aiRouter } from "./routes/ai.js";
 import { authRouter } from "./routes/auth.js";
@@ -19,6 +24,7 @@ export function createApp() {
   const app = express();
 
   app.disable("x-powered-by");
+  if (env.TRUST_PROXY > 0) app.set("trust proxy", env.TRUST_PROXY);
   app.use(helmet());
   app.use(
     cors({
@@ -37,8 +43,46 @@ export function createApp() {
   app.use(express.json({ limit: "1mb", strict: true }));
 
   app.get("/api/health", (_request, response) => {
-    response.status(200).json({ data: { status: "ok", timestamp: new Date().toISOString() } });
+    const mongoReady = mongoose.connection.readyState === 1;
+    const redisHealth = getRedisHealth();
+    const ok = mongoReady || env.NODE_ENV !== "production";
+    response.status(ok ? 200 : 503).json({
+      data: {
+        status: ok ? "ok" : "degraded",
+        timestamp: new Date().toISOString(),
+        services: {
+          mongodb: mongoReady ? "connected" : "disconnected",
+          redis: redisHealth,
+        },
+      },
+    });
   });
+
+  app.get("/robots.txt", (request, response) => {
+    const forwardedHost = request.get("x-forwarded-host") || request.get("host");
+    const forwardedProto = request.get("x-forwarded-proto") || request.protocol || "http";
+    const siteUrl = forwardedHost ? `${forwardedProto}://${forwardedHost}` : env.PUBLIC_SITE_URL;
+    response.type("text/plain").send(buildRobotsTxt(siteUrl));
+  });
+
+  app.get(
+    "/sitemap.xml",
+    asyncHandler(async (request, response) => {
+      const forwardedHost = request.get("x-forwarded-host") || request.get("host");
+      const forwardedProto = request.get("x-forwarded-proto") || request.protocol || "http";
+      const siteUrl = forwardedHost ? `${forwardedProto}://${forwardedHost}` : env.PUBLIC_SITE_URL;
+      const cacheKey = `${SITEMAP_CACHE_KEY}:${siteUrl}`;
+      const cached = await getCachedJson<string>(cacheKey);
+      if (cached) {
+        response.type("application/xml").send(cached);
+        return;
+      }
+      const publishedApps = await AppModel.find({ isPublished: true }).select("slug updatedAt").sort({ updatedAt: -1 }).limit(1_000).lean();
+      const xml = buildSitemapXml(siteUrl, publishedApps);
+      await setCachedJson(cacheKey, xml, 300);
+      response.type("application/xml").send(xml);
+    }),
+  );
   app.use("/api/auth", authRateLimit, authRouter);
   app.use("/api/ai", aiRateLimit, aiRouter);
   app.use("/api/runtime", runtimeRateLimit, runtimeRouter);

@@ -1,0 +1,17 @@
+{
+  "name": "Kritix Studio — No-Code & AI Full-Stack App Builder",
+  "short_name": "Kritix Studio",
+  "description": "Visual no-code and AI application builder for full-stack web apps, custom entities, workflows, Value Help, and role-based access.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#060913",
+  "theme_color": "#060913",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

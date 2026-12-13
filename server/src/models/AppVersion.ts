@@ -28,7 +28,7 @@ const appVersionSchema = new Schema<AppVersionShape>({
   isPublished: { type: Boolean, required: true },
   action: { type: String, enum: ["initial", "edit", "publish", "unpublish", "restore"], required: true },
   createdBy: { type: Schema.Types.ObjectId, ref: "User", default: null },
-}, { timestamps: { createdAt: true, updatedAt: false }, versionKey: false });
+}, { timestamps: { createdAt: true, updatedAt: false }, versionKey: false, minimize: false });
 
 appVersionSchema.index({ appId: 1, version: 1 }, { unique: true, name: "app_version_unique" });
 appVersionSchema.index({ workspaceId: 1, appId: 1, createdAt: -1 }, { name: "app_versions_recent" });
